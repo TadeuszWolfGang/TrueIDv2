@@ -642,33 +642,46 @@ def write_new(path, raw, mode=0o600):
         os.close(fd)
 
 
+# The product Alpine base digest lives only in integrations/sycope/Dockerfile (Dependabot bumps it there),
+# so it is validated by shape, not by a copy. The Debian digest is the CI-only derived fixture and is not
+# present in the product Dockerfile, so it stays pinned here.
+SOURCE_BASE_DEBIAN = 'FROM python:3.11-slim@sha256:673719e071ecf27434fd2635bbd8d00f49f4fdd81f243143438a42ced8bedf60'
+SOURCE_BASE_ALPINE = r'FROM python:3\.11-alpine@sha256:[0-9a-f]{64}'
+
+
 def source_base_profile(dockerfile):
     need(type(dockerfile) is str, 'SOURCE')
-    approved = (
-        'FROM python:3.11-slim@sha256:673719e071ecf27434fd2635bbd8d00f49f4fdd81f243143438a42ced8bedf60',
-        'FROM python:3.11-alpine@sha256:769f2b47fc4722cc68ce31b9629672b2253919ce8286197c9d4fec7bf44c9ae5',
-    )
     from_lines = [line for line in dockerfile.split('\n')
                   if re.match(r'(?i)^\s*FROM(?:\s|$)', line) is not None]
-    need(len(from_lines) == 1 and from_lines[0] in approved, 'SOURCE')
+    need(len(from_lines) == 1 and
+         (from_lines[0] == SOURCE_BASE_DEBIAN or re.fullmatch(SOURCE_BASE_ALPINE, from_lines[0]) is not None),
+         'SOURCE')
 
 
 def run_source_base_controls():
-    debian = 'FROM python:3.11-slim@sha256:673719e071ecf27434fd2635bbd8d00f49f4fdd81f243143438a42ced8bedf60'
-    alpine = 'FROM python:3.11-alpine@sha256:769f2b47fc4722cc68ce31b9629672b2253919ce8286197c9d4fec7bf44c9ae5'
+    debian = SOURCE_BASE_DEBIAN
+    # Synthetic digests: the real product digest is not duplicated outside the Dockerfile.
+    alpine = 'FROM python:3.11-alpine@sha256:' + '1a2b3c4d' * 8
+    bumped = 'FROM python:3.11-alpine@sha256:' + '5e6f7a8b' * 8
     suffix = '\nCOPY --from=ghcr.io/astral-sh/uv:0.12.8 /uv /uvx /bin/\n'
     cases = (
         ('approved-debian', debian + suffix, False),
         ('approved-alpine', alpine + suffix, False),
+        ('bumped-alpine-digest', bumped + suffix, False),
         ('unapproved-debian-digest', debian[:-64] + '0' * 64 + suffix, True),
-        ('unapproved-alpine-digest', alpine[:-64] + '0' * 64 + suffix, True),
         ('crossed-debian-digest', debian[:-64] + alpine[-64:] + suffix, True),
-        ('crossed-alpine-digest', alpine[:-64] + debian[-64:] + suffix, True),
         ('unpinned-debian-tag', 'FROM python:3.11-slim' + suffix, True),
         ('unpinned-alpine-tag', 'FROM python:3.11-alpine' + suffix, True),
         ('unapproved-tag', alpine.replace('3.11-alpine', '3.12-alpine') + suffix, True),
+        ('unapproved-patch-tag', alpine.replace('3.11-alpine', '3.11.9-alpine') + suffix, True),
+        ('unapproved-alpine-release-tag', alpine.replace('3.11-alpine', '3.11-alpine3.20') + suffix, True),
+        ('unapproved-image', alpine.replace('FROM python:', 'FROM pythonx:') + suffix, True),
         ('explicit-registry', alpine.replace('FROM python:', 'FROM docker.io/library/python:') + suffix, True),
         ('short-digest', alpine[:-1] + suffix, True),
+        ('long-digest', alpine + '0' + suffix, True),
+        ('empty-digest', 'FROM python:3.11-alpine@sha256:' + suffix, True),
+        ('non-sha256-digest', alpine.replace('@sha256:', '@sha512:') + suffix, True),
+        ('non-hex-digest', alpine[:-1] + 'g' + suffix, True),
         ('uppercase-digest', alpine[:-64] + alpine[-64:].upper() + suffix, True),
         ('missing-from', suffix, True),
         ('multiple-from', debian + '\n' + alpine + suffix, True),
@@ -689,7 +702,7 @@ def run_source_base_controls():
         else:
             need(not reject, 'INTERNAL')
         count += 1
-    need(count == 21, 'INTERNAL')
+    need(count == 27, 'INTERNAL')
     return {'status': 'PASS', 'case_count': count, 'passed': count, 'failed': 0}
 
 

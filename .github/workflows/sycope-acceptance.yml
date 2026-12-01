@@ -618,15 +618,16 @@ jobs:
 
           def ci_fixture_recipe(raw):
               need(type(raw) is bytes and len(raw) in (1665, 1667), 'CI_FIXTURE_SOURCE')
-              source_sha = hashlib.sha256(raw).hexdigest()
-              alpine = b'FROM python:3.11-alpine@sha256:769f2b47fc4722cc68ce31b9629672b2253919ce8286197c9d4fec7bf44c9ae5\n'
+              # The Alpine digest lives only in integrations/sycope/Dockerfile (Dependabot bumps it there), so it is
+              # parsed by shape instead of being copied here. Every other byte stays bound by the derived recipe hash.
+              alpine = re.compile(rb'^FROM python:3\.11-alpine@sha256:[0-9a-f]{64}\n', re.M)
               debian = b'FROM python:3.11-slim@sha256:673719e071ecf27434fd2635bbd8d00f49f4fdd81f243143438a42ced8bedf60\n'
-              if source_sha == '9c3014a2bb28d379f53e25e58fbe47c69411807bbf6ce0b35c1004b740a34bdc':
-                  need(raw.count(alpine) == 1 and raw.count(debian) == 0, 'CI_FIXTURE_SOURCE')
-                  recipe = raw.replace(alpine, debian, 1)
+              need(len(re.findall(rb'^[ \t]*FROM\b', raw, re.I | re.M)) == 1, 'CI_FIXTURE_SOURCE')
+              if alpine.search(raw) is not None:
+                  need(len(alpine.findall(raw)) == 1 and raw.count(debian) == 0, 'CI_FIXTURE_SOURCE')
+                  recipe = alpine.sub(lambda _match: debian, raw, count=1)
               else:
-                  need(source_sha == '6fb4813edcdcaaed0cf295b1001c16466b3dd13894ddadf793764c18d5150725' and
-                       raw.count(debian) == 1 and raw.count(alpine) == 0, 'CI_FIXTURE_SOURCE')
+                  need(raw.count(debian) == 1, 'CI_FIXTURE_SOURCE')
                   recipe = raw
               need(hashlib.sha256(recipe).hexdigest() ==
                    '6fb4813edcdcaaed0cf295b1001c16466b3dd13894ddadf793764c18d5150725', 'CI_FIXTURE_RECIPE')
