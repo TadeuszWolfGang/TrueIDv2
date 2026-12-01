@@ -31,6 +31,13 @@ updates:
     directory: "/integrations/sycope"
     schedule:
       interval: monthly
+    ignore:
+      # Project is pinned to Python 3.11 (requires-python >=3.11,<3.12).
+      # Allow digest and patch updates only; a 3.15 migration is separate work.
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
   - package-ecosystem: uv
     directory: "/integrations/sycope"
     schedule:
