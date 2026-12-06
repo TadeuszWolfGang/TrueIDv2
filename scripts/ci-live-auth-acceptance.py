@@ -75,7 +75,7 @@ def ci_fixture_read(path):
         before = os.fstat(fd)
         need(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid() and
              before.st_nlink == 1 and stat.S_IMODE(before.st_mode) == 0o444 and
-             before.st_size in (1665, 1667), 'CI_FIXTURE_FILE')
+             before.st_size in (1787, 1789), 'CI_FIXTURE_FILE')
         raw = os.read(fd, 4097)
         identity = lambda value: (value.st_dev, value.st_ino, value.st_uid, value.st_gid,
                                   value.st_mode, value.st_nlink, value.st_size,
@@ -88,7 +88,7 @@ def ci_fixture_read(path):
 
 
 def ci_fixture_recipe(raw):
-    need(type(raw) is bytes and len(raw) in (1665, 1667), 'CI_FIXTURE_SOURCE')
+    need(type(raw) is bytes and len(raw) in (1787, 1789), 'CI_FIXTURE_SOURCE')
     # The Alpine digest lives only in integrations/sycope/Dockerfile (Dependabot bumps it there), so it is
     # parsed by shape instead of being copied here. Every other byte stays bound by the derived recipe hash.
     alpine = re.compile(rb'^FROM python:3\.11-alpine@sha256:[0-9a-f]{64}\n', re.M)
@@ -101,7 +101,7 @@ def ci_fixture_recipe(raw):
         need(raw.count(debian) == 1, 'CI_FIXTURE_SOURCE')
         recipe = raw
     need(hashlib.sha256(recipe).hexdigest() ==
-         '6fb4813edcdcaaed0cf295b1001c16466b3dd13894ddadf793764c18d5150725', 'CI_FIXTURE_RECIPE')
+         '4c151f4293e45adb1da7b3f2bcb09264d7c8f29d53971d3b4ba7dd91637fe10e', 'CI_FIXTURE_RECIPE')
     return recipe
 
 
