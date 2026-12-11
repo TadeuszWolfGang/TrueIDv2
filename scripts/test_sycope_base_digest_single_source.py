@@ -15,7 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE = ROOT / 'integrations/sycope/Dockerfile'
-RECIPE_SHA256 = '4c151f4293e45adb1da7b3f2bcb09264d7c8f29d53971d3b4ba7dd91637fe10e'
+RECIPE_SHA256 = '36b49d1630805c96e925d3359174332f1efdcd049f2529a1f1a62905eaa90d51'
 BUMPED = '7' * 64
 
 
