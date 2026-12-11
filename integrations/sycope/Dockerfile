@@ -4,14 +4,15 @@ FROM python:3.11-alpine@sha256:7fbad8e4652eae0186429a6f26cf5b23e27e8c6fd7ac4d0cf
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.8 /uv /uvx /bin/
 
-# Apply post-base security fixes for Kerberos and BusyBox (CVE-2026-140044).
+# Apply post-base security fixes for Kerberos, BusyBox and SQLite.
 # Guarded on apk so the derived Debian CI fixture skips it.
 RUN if command -v apk >/dev/null 2>&1; then \
     apk add --no-cache --upgrade \
         'krb5-libs>=1.22.3-r0' \
         'busybox>=1.37.0-r32' \
         'busybox-binsh>=1.37.0-r32' \
-        'ssl_client>=1.37.0-r32'; \
+        'ssl_client>=1.37.0-r32' \
+        'sqlite-libs>=3.54.1-r0'; \
     fi
 
 # Update inherited packaging tooling separately from the locked application environment.
