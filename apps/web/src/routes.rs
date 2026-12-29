@@ -473,5 +473,6 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
 pub fn system_routes() -> Router<AppState> {
     Router::new()
         .route("/health", get(routes_v1::health))
+        .route("/ready", get(routes_v1::ready))
         .route("/metrics", get(routes_proxy::proxy_metrics))
 }

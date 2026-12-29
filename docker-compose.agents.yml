@@ -1,0 +1,28 @@
+# May be added to any web profile. Keep the CA signing key off the server.
+services:
+  engine:
+    ports:
+      - "${AGENT_BIND_IP:-0.0.0.0}:${AD_TLS_PORT:-5615}:5615/tcp"
+      - "${AGENT_BIND_IP:-0.0.0.0}:${DHCP_TLS_PORT:-5617}:5617/tcp"
+    environment:
+      AD_TLS_BIND: "0.0.0.0:5615"
+      DHCP_TLS_BIND: "0.0.0.0:5617"
+      TLS_CA_CERT: /app/tls/ca.pem
+      TLS_SERVER_CERT: /app/tls/server.pem
+      TLS_SERVER_KEY: /app/tls/server-key.pem
+    volumes:
+      - type: bind
+        source: ${TLS_CERT_DIR:-./tls}/ca.pem
+        target: /app/tls/ca.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TLS_CERT_DIR:-./tls}/server.pem
+        target: /app/tls/server.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TLS_CERT_DIR:-./tls}/server-key.pem
+        target: /app/tls/server-key.pem
+        read_only: true
+        bind: {create_host_path: false}

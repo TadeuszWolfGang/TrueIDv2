@@ -1,42 +1,51 @@
-# docker-compose.tls.yml — TLS override example using Traefik reverse proxy.
-#
-# Usage:
-#   docker-compose -f docker-compose.yml -f docker-compose.tls.yml up -d
-#
-# Prerequisites:
-#   - DNS record pointing to this host
-#   - Port 80 + 443 open (Traefik handles Let's Encrypt ACME challenge)
-#   - Create .env with all required secrets (see README.md)
-
+# HTTPS through Traefik. Combine with docker-compose.yml, never with .https.yml.
 services:
+  web:
+    ports: !override []
+
   traefik:
-    image: traefik:v3.2
+    image: traefik:v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267
     command:
-      - "--providers.docker=true"
-      - "--providers.docker.exposedbydefault=false"
+      - "--providers.file.directory=/etc/traefik/dynamic"
       - "--entrypoints.web.address=:80"
       - "--entrypoints.websecure.address=:443"
+      - "--entrypoints.websecure.http.tls=true"
+      - "--entrypoints.websecure.http.tls.certresolver=le"
       - "--certificatesresolvers.le.acme.httpchallenge.entrypoint=web"
-      - "--certificatesresolvers.le.acme.email=${ACME_EMAIL:-admin@example.com}"
+      - "--certificatesresolvers.le.acme.email=${ACME_EMAIL:?Set ACME_EMAIL for Traefik}"
       - "--certificatesresolvers.le.acme.storage=/letsencrypt/acme.json"
       - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--ping=true"
     ports:
-      - "80:80"
-      - "443:443"
+      - "${WEB_BIND_IP:-0.0.0.0}:${PROXY_HTTP_PORT:-80}:80"
+      - "${WEB_BIND_IP:-0.0.0.0}:${WEB_HTTPS_PORT:-443}:443"
+    configs:
+      - source: traefik_routes
+        target: /etc/traefik/dynamic/routes.yml
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - letsencrypt:/letsencrypt
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
-  web:
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.trueid.rule=Host(`${TRUEID_HOST:-trueid.example.com}`)"
-      - "traefik.http.routers.trueid.entrypoints=websecure"
-      - "traefik.http.routers.trueid.tls.certresolver=le"
-      - "traefik.http.services.trueid.loadbalancer.server.port=3000"
-    # Override: don't expose port 3000 directly when behind Traefik
-    ports: []
+# The only backend is the private Compose service. No Docker socket required.
+configs:
+  traefik_routes:
+    content: |
+      http:
+        routers:
+          trueid:
+            rule: 'Host(`${TRUEID_HOST:?Set TRUEID_HOST for Traefik}`)'
+            entryPoints: [websecure]
+            service: trueid
+        services:
+          trueid:
+            loadBalancer:
+              servers:
+                - url: http://web:3000
 
 volumes:
   letsencrypt:

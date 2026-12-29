@@ -773,7 +773,8 @@ pub(crate) async fn promote_discovered_subnet(
         }
     }
     let db = helpers::require_db(&state, &auth.request_id)?;
-    let mut tx = db.pool().begin().await.map_err(|e| {
+    // Promotion reads and then writes the same snapshot.
+    let mut tx = db.pool().begin_with("BEGIN IMMEDIATE").await.map_err(|e| {
         warn!(error = %e, "Failed to begin subnet promotion transaction");
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,

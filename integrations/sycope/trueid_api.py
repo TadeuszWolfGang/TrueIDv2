@@ -166,6 +166,10 @@ def _reject_redirects(response: requests.Response) -> None:
         raise ValueError(_REDIRECT_ERROR.format(status=response.status_code))
 
 
+class EventHistoryGap(ValueError):
+    """Stop ingestion until the missing range is reconciled."""
+
+
 class TrueIdApi:
     """
     TrueID REST API client.
@@ -229,7 +233,7 @@ class TrueIdApi:
 
     def get_active_mappings(self) -> List[Dict[str, Any]]:
         """
-        Fetch all currently active IP-to-identity mappings.
+        Legacy single-page reader. Never use for a lookup replacement.
 
         Returns:
             List of mapping dicts with keys: ip, mac, current_users,
@@ -251,9 +255,61 @@ class TrueIdApi:
 
         payload = response.json()
         data = payload.get("data", payload) if isinstance(payload, dict) else payload
+        # The v1 list can include expired history. Older responses omitted
+        # is_active entirely. Never refresh a lookup from an inactive record.
+        data = [row for row in data if row.get("is_active", True) is True]
         logger.info(f"TrueID: Retrieved {len(data)} active mappings")
 
         return data
+
+    def get_mapping_snapshot(self) -> List[Dict[str, Any]]:
+        """Only return a complete, stable snapshot suitable for destructive reconciliation."""
+        rows, seen = [], set()
+        page, limit = 1, 200
+        while True:
+            response = self.session.get(self._request_url("mappings"), timeout=30, allow_redirects=False,
+                                        params={"active": "true", "sort": "ip", "order": "asc",
+                                                "page": page, "per_page": limit})
+            _reject_redirects(response)
+            response.raise_for_status()
+            body = response.json()
+            if response.status_code != 200 or not isinstance(body, dict):
+                raise ValueError("Invalid mappings response")
+            if page == 1:
+                total, version = body.get("total"), body.get("snapshot")
+                if (type(total) is not int or total < 0 or not isinstance(version, str)
+                        or not version.strip()):
+                    raise ValueError("Missing mapping snapshot")
+            batch = body.get("data")
+            numbers = {"total": total, "page": page, "per_page": limit}
+            if (any(type(body.get(k)) is not int or body[k] != v for k, v in numbers.items())
+                    or body.get("snapshot") != version or not isinstance(batch, list)
+                    or len(batch) != min(limit, total - len(rows))):
+                raise ValueError("Incomplete or changed mapping snapshot")
+            for row in batch:
+                if (not isinstance(row, dict) or row.get("is_active") is not True
+                        or not isinstance(row.get("ip"), str)
+                        or not isinstance(row.get("selected_user"), str) or not row["selected_user"].strip()):
+                    raise ValueError("Invalid active mapping")
+                ip = ipaddress.ip_address(row["ip"])
+                if ip in seen or (rows and row["ip"] <= rows[-1]["ip"]):
+                    raise ValueError("Repeated or unordered mapping")
+                seen.add(ip)
+                rows.append(row)
+            if len(rows) == total:
+                return rows
+            page += 1
+
+    def get_event_page(self, after_id: int, limit: int):
+        response = self.session.get(self._request_url("events"), params={"after_id": after_id, "limit": limit},
+                                    timeout=30, allow_redirects=False)
+        _reject_redirects(response)
+        if response.status_code == 409:
+            raise EventHistoryGap("Missing or restored event history")
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError("Invalid event page")
+        return response.json()
 
     def get_events_since(self, since_timestamp: int) -> List[Dict[str, Any]]:
         """

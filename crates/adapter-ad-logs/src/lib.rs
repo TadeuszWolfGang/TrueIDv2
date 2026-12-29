@@ -8,8 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::mpsc::Sender;
 use tracing::warn;
+use trueid_common::intake::EventSender;
 use trueid_common::model::{IdentityEvent, SourceType};
 
 const MAX_PACKET_SIZE: usize = 8192;
@@ -24,7 +24,7 @@ const MAX_TCP_CONNECTIONS_PER_IP: usize = 16;
 /// Syslog listener that extracts identity events from AD logs.
 pub struct AdLogsAdapter {
     bind_addr: SocketAddr,
-    sender: Sender<IdentityEvent>,
+    sender: EventSender,
 }
 
 impl AdLogsAdapter {
@@ -33,8 +33,11 @@ impl AdLogsAdapter {
     /// Parameters: `bind_addr` - UDP/TCP bind address,
     /// `sender` - channel for outgoing events.
     /// Returns: configured `AdLogsAdapter`.
-    pub fn new(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> Self {
-        Self { bind_addr, sender }
+    pub fn new(bind_addr: SocketAddr, sender: impl Into<EventSender>) -> Self {
+        Self {
+            bind_addr,
+            sender: sender.into(),
+        }
     }
 
     /// Runs UDP and TCP syslog listeners.
@@ -42,37 +45,38 @@ impl AdLogsAdapter {
     /// Parameters: none.
     /// Returns: `Ok(())` on graceful shutdown or an error.
     pub async fn run(&self) -> Result<()> {
-        let udp_sender = self.sender.clone();
-        let udp_addr = self.bind_addr;
-        let udp_task = tokio::spawn(async move {
-            if let Err(err) = run_udp(udp_addr, udp_sender).await {
-                warn!(error = %err, "UDP syslog listener stopped");
-            }
-        });
+        self.run_with_ready(|| {}).await
+    }
 
-        let tcp_sender = self.sender.clone();
-        let tcp_addr = self.bind_addr;
-        let tcp_task = tokio::spawn(async move {
-            if let Err(err) = run_tcp(tcp_addr, tcp_sender).await {
-                warn!(error = %err, "TCP syslog listener stopped");
-            }
-        });
-
-        let _ = tokio::join!(udp_task, tcp_task);
+    /// Signals once all required sockets are bound. The signal is valid
+    /// only while this future is alive.
+    pub async fn run_with_ready(&self, on_bound: impl FnOnce()) -> Result<()> {
+        let socket = UdpSocket::bind(self.bind_addr).await?;
+        let listener = TcpListener::bind(self.bind_addr).await?;
+        on_bound();
+        // Keep both futures owned by the adapter. If one fails, immediately
+        // release the other socket so a retry can bind the pair again.
+        tokio::try_join!(
+            run_udp(socket, self.sender.clone()),
+            run_tcp(listener, self.sender.clone())
+        )?;
         Ok(())
     }
 }
 
 /// Runs the UDP syslog listener loop.
 ///
-/// Parameters: `bind_addr` - UDP bind address, `sender` - event channel.
+/// Parameters: `socket` - bound UDP socket, `sender` - event channel.
 /// Returns: `Ok(())` on clean shutdown or an error.
-async fn run_udp(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> Result<()> {
-    let socket = UdpSocket::bind(bind_addr).await?;
+async fn run_udp(socket: UdpSocket, sender: EventSender) -> Result<()> {
     let mut buffer = vec![0_u8; MAX_PACKET_SIZE];
 
     loop {
-        let (len, peer) = socket.recv_from(&mut buffer).await?;
+        let (len, peer) = tokio::select! {
+            biased;
+            _ = sender.stopped() => return Ok(()),
+            result = socket.recv_from(&mut buffer) => result?,
+        };
         let message = &buffer[..len];
         if let Err(err) = handle_message(message, &sender).await {
             warn!(?peer, error = %err, "Invalid UDP syslog message");
@@ -85,14 +89,22 @@ async fn run_udp(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> Result
 /// Enforces global and per-IP connection limits; excess connections are
 /// refused with a warning instead of exhausting memory.
 ///
-/// Parameters: `bind_addr` - TCP bind address, `sender` - event channel.
+/// Parameters: `listener` - bound TCP socket, `sender` - event channel.
 /// Returns: `Ok(())` on clean shutdown or an error.
-async fn run_tcp(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> Result<()> {
-    let listener = TcpListener::bind(bind_addr).await?;
+async fn run_tcp(listener: TcpListener, sender: EventSender) -> Result<()> {
     let global_sem = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CONNECTIONS));
     let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut clients = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = tokio::select! {
+            biased;
+            _ = sender.stopped() => break,
+            Some(result)=clients.join_next(), if !clients.is_empty() => {
+                result?;
+                continue;
+            }
+            result=listener.accept()=>result?,
+        };
         let permit = match global_sem.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
@@ -112,7 +124,7 @@ async fn run_tcp(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> Result
         }
         let sender = sender.clone();
         let per_ip_clone = per_ip.clone();
-        tokio::spawn(async move {
+        clients.spawn(async move {
             let _permit = permit;
             let _ip_guard = PerIpGuard {
                 map: per_ip_clone,
@@ -123,6 +135,11 @@ async fn run_tcp(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> Result
             }
         });
     }
+    drop(listener);
+    while let Some(joined) = clients.join_next().await {
+        joined?;
+    }
+    Ok(())
 }
 
 /// Decrements a per-IP connection counter when dropped.
@@ -150,15 +167,16 @@ impl Drop for PerIpGuard {
 ///
 /// Parameters: `stream` - TCP stream, `sender` - event channel.
 /// Returns: `Ok(())` on client disconnect or an error.
-async fn handle_tcp_client(
-    stream: tokio::net::TcpStream,
-    sender: Sender<IdentityEvent>,
-) -> Result<()> {
+async fn handle_tcp_client(stream: tokio::net::TcpStream, sender: EventSender) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line: Vec<u8> = Vec::with_capacity(1024);
     loop {
         line.clear();
-        let newline_found = read_capped_line(&mut reader, &mut line).await?;
+        let newline_found = tokio::select! {
+            biased;
+            _=sender.stopped()=>return Ok(()),
+            read=read_capped_line(&mut reader,&mut line)=>read?,
+        };
         if line.is_empty() && !newline_found {
             return Ok(()); // clean EOF
         }
@@ -167,7 +185,11 @@ async fn handle_tcp_client(
                 bytes = line.len(),
                 "TCP syslog line exceeds {} bytes — discarding remainder", MAX_TCP_LINE_BYTES
             );
-            discard_until_newline(&mut reader).await?;
+            tokio::select! {
+                biased;
+                _=sender.stopped()=>return Ok(()),
+                result=discard_until_newline(&mut reader)=>result?,
+            }
         }
         if let Err(err) = handle_message(&line, &sender).await {
             warn!(error = %err, "Invalid TCP syslog message");
@@ -237,7 +259,7 @@ async fn discard_until_newline<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut 
 ///
 /// Parameters: `message` - raw syslog bytes, `sender` - event channel.
 /// Returns: `Ok(())` on success or an error.
-async fn handle_message(message: &[u8], sender: &Sender<IdentityEvent>) -> Result<()> {
+async fn handle_message(message: &[u8], sender: &EventSender) -> Result<()> {
     if let Some(event) = parse_event(message)? {
         if let Err(err) = sender.send(event).await {
             warn!(error = %err, "Failed to send identity event");

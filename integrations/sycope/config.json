@@ -10,6 +10,7 @@
   "sycope_pass": "",
   "api_base": "/npm/api/v1/",
 
+  "lookup_write_mode": "disabled",
   "lookup_name": "TrueID_Enrichment",
 
   "enable_event_index": false,

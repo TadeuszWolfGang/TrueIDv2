@@ -203,6 +203,8 @@ async fn spawn_mock_engine_retention_run() -> (String, tokio::task::JoinHandle<(
 /// Parameters: `db` - initialized in-memory DB handle.
 /// Returns: none.
 async fn seed_test_data(db: &trueid_common::db::Db) {
+    // The test data includes concurrent sessions up to two hours old.
+    db.set_config("stale_ttl_minutes", "180").await.unwrap();
     let base = vec![
         (
             "10.1.2.3",
@@ -279,6 +281,7 @@ async fn seed_test_data(db: &trueid_common::db::Db) {
             .expect("history upsert_mapping failed");
     }
 
+    db.set_config("stale_ttl_minutes", "5").await.unwrap();
     // Phase 2 seed: subnets.
     sqlx::query(
         "INSERT INTO subnets (id, cidr, name, vlan_id, location) VALUES (1, '10.1.2.0/24', 'Office LAN', 100, 'Floor 3')",
@@ -1047,6 +1050,59 @@ async fn test_search_pagination_edge_cases() {
 }
 
 #[tokio::test]
+async fn test_timeline_preserves_utc_order_and_submillisecond_cursor_bounds() {
+    let (app, db) = build_test_app().await;
+    let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
+    let mut ids = Vec::new();
+    for timestamp in [
+        "2026-03-03T00:00:00.123400002+00:00",
+        "2026-03-03 00:00:00.123400001",
+        "2026-03-02T19:00:00.123400001-05:00",
+        "2026-03-03T01:00:00.1234+01:00",
+        "2026-03-03T00:00:00.999999999Z",
+        "2026-03-03 00:00:01",
+        "2026-03-03T00:00:01.000000001Z",
+    ] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO events(ip,user,source,timestamp,raw_data)
+             VALUES ('192.0.2.55','mixed-clock','Radius',?,'test') RETURNING id",
+        )
+        .bind(timestamp)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+
+    // The second and third records tie in UTC. The first is a nanosecond
+    // newer, so it must sort ahead of both despite its smaller row ID.
+    let expected = [ids[5], ids[4], ids[0], ids[2], ids[1]];
+    for subject in ["ip/192.0.2.55", "user/mixed-clock"] {
+        let base = format!(
+            "/api/v2/timeline/{subject}?limit=1&from=2026-03-03T00:00:00.123400001Z&to=2026-03-03T00:00:01Z"
+        );
+        let mut uri = base.clone();
+        for (page, id) in expected.iter().enumerate() {
+            let (status, body) = auth_get(&app, &cookie, &uri).await;
+            assert_eq!(status, StatusCode::OK);
+            let events = &body["events"];
+            assert_eq!(events["total"], expected.len());
+            assert_eq!(events["data"].as_array().unwrap().len(), 1);
+            assert_eq!(events["data"][0]["id"].as_i64(), Some(*id));
+            if page + 1 == expected.len() {
+                assert!(events["next_cursor"].is_null());
+            } else {
+                let cursor = events["next_cursor"].as_str().unwrap();
+                uri = format!("{base}&cursor={}", encode(cursor));
+            }
+        }
+        let (status, legacy) = auth_get(&app, &cookie, &format!("{base}&page=3")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(legacy["events"]["data"][0]["id"], ids[0]);
+    }
+}
+
+#[tokio::test]
 async fn test_timeline_ip_cursor_pagination() {
     let (app, _) = build_test_app().await;
     let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
@@ -1527,6 +1583,65 @@ async fn test_search_returns_enrichment_fields() {
     assert_eq!(target["subnet_name"], "Office LAN");
     assert_eq!(target["hostname"], "jkowalski-pc.corp.local");
     assert_eq!(target["device_type"], "Windows 10/11");
+}
+
+#[tokio::test]
+async fn expiration_removes_stale_users_from_active_api_and_keeps_history() {
+    let (app, db) = build_test_app().await;
+    let now: chrono::DateTime<Utc> = "2026-03-02T14:00:00.500Z".parse().unwrap();
+    for (ip, name, source, age, confidence) in [
+        ("192.0.2.10", "expired", SourceType::Radius, 20, 98),
+        ("192.0.2.11", "former", SourceType::Radius, 5, 95),
+        ("192.0.2.11", "survivor", SourceType::AdLog, 1, 80),
+    ] {
+        db.upsert_mapping_at(
+            IdentityEvent {
+                source,
+                ip: ip.parse().unwrap(),
+                user: name.into(),
+                timestamp: now - Duration::minutes(age),
+                raw_data: String::new(),
+                mac: None,
+                confidence_score: confidence,
+            },
+            Some(name),
+            now - Duration::minutes(age),
+        )
+        .await
+        .unwrap();
+    }
+    let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
+    let endpoint = "/api/v1/mappings?active=true&search=192.0.2.";
+    let (status, before) = auth_get(&app, &cookie, endpoint).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["total"], 2);
+    db.deactivate_stale_at(5, now).await.unwrap();
+
+    let (status, after) = auth_get(&app, &cookie, endpoint).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["total"], 1);
+    let remaining = &after["data"][0];
+    assert_eq!(remaining["ip"], "192.0.2.11");
+    assert_eq!(remaining["current_users"], json!(["survivor"]));
+    assert_eq!(remaining["source"], "AdLog");
+    assert_eq!(remaining["confidence_score"], 80);
+    assert_eq!(remaining["vendor"], "survivor");
+    assert_eq!(remaining["multi_user"], false);
+    let (status, inactive) = auth_get(
+        &app,
+        &cookie,
+        "/api/v1/mappings?active=false&search=192.0.2.10",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inactive["total"], 1);
+    assert_eq!(inactive["data"][0]["current_users"], json!([]));
+    assert_eq!(inactive["data"][0].get("selected_user"), Some(&Value::Null));
+    let history: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE ip LIKE '192.0.2.%'")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(history, 3);
 }
 
 #[tokio::test]
@@ -3928,6 +4043,241 @@ async fn test_retention_audit_minimum() {
 }
 
 #[tokio::test]
+async fn import_order_and_retry_preserve_winner_sessions_and_history() {
+    let (app, db) = build_test_app().await;
+    db.set_config("stale_ttl_minutes", "60").await.unwrap();
+    let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
+    let now = Utc::now();
+    let earlier = now - Duration::minutes(20);
+    for (ip, reverse) in [("192.0.2.41", false), ("192.0.2.42", true)] {
+        let mut rows = vec![
+            json!({"ip":ip,"user":"zoe","source":"Manual","timestamp":now,"mac":"00:00:00:00:00:02"}),
+            json!({"ip":ip,"user":"alice","source":"Manual","timestamp":earlier,"mac":"00:00:00:00:00:01"}),
+        ];
+        if reverse {
+            rows.reverse();
+        }
+        let batch = json!({"events":rows});
+        for attempt in 1..=2 {
+            let (status, result) = auth_post(&app, &cookie, "/api/v2/import/events", &batch).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["imported"], 2);
+            assert_eq!(result["history_only"], 0);
+            if attempt == 2 {
+                assert_eq!(result["mapping_changes"], 0);
+            }
+            let winner: (String, chrono::DateTime<Utc>, String) =
+                sqlx::query_as("SELECT user, last_seen, mac FROM mappings WHERE ip = ?")
+                    .bind(ip)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(winner, ("zoe".into(), now, "00:00:00:00:00:02".into()));
+            let (status, mappings) = auth_get(
+                &app,
+                &cookie,
+                &format!("/api/v1/mappings?active=true&search={ip}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(mappings["total"], 1);
+            let row = &mappings["data"][0];
+            assert_eq!(row["selected_user"], "zoe");
+            assert_eq!(row["last_seen"], json!(now));
+            assert_eq!(row["current_users"], json!(["alice", "zoe"]));
+            assert_eq!(row["multi_user"], true);
+            assert_eq!(
+                db.get_events_for_ip(ip, 10).await.unwrap().len(),
+                2 * attempt
+            );
+        }
+        let (_, _, csv) = auth_get_raw(
+            &app,
+            &cookie,
+            &format!("/api/v2/export/mappings?format=csv&ip={ip}"),
+        )
+        .await;
+        let csv = String::from_utf8(csv).unwrap();
+        assert!(
+            csv.contains(&format!("{ip},zoe,00:00:00:00:00:02,Manual,")),
+            "{csv}"
+        );
+        assert!(csv.contains("alice;zoe"));
+    }
+}
+
+#[tokio::test]
+async fn historical_import_restores_only_live_sessions_and_preserves_every_observation() {
+    let (app, db) = build_test_app().await;
+    let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
+    let now = Utc::now();
+    let ip = "192.0.2.43";
+    let batch = json!({"mode":"historical", "events":[
+        {"ip":ip,"user":"recent","source":"Manual","timestamp":now - Duration::minutes(1)},
+        {"ip":ip,"user":"expired","source":"Radius","timestamp":now - Duration::minutes(6)},
+        {"ip":"192.0.2.44","user":"expired","timestamp":now - Duration::hours(1)},
+        {"ip":ip,"user":"missing-time","source":"Radius"}
+    ]});
+    for pass in 0..2 {
+        let (status, result) = auth_post(&app, &cookie, "/api/v2/import/events", &batch).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["imported"], 3);
+        assert_eq!(result["history_only"], 2);
+        assert_eq!(result["mapping_changes"], 1 - pass);
+        assert_eq!(result["skipped"], 1);
+        assert!(result["errors"][0].as_str().unwrap().contains("timestamp"));
+    }
+    let (_, rows) = auth_get(&app, &cookie, "/api/v1/mappings?search=192.0.2.43").await;
+    assert_eq!(rows["data"][0]["selected_user"], "recent");
+    assert_eq!(rows["data"][0]["current_users"], json!(["recent"]));
+    assert_eq!(rows["data"][0]["multi_user"], false);
+    assert!(db.get_mapping("192.0.2.44").await.unwrap().is_none());
+    let events = db.get_events_for_ip(ip, 20).await.unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events.iter().filter(|e| e.user == "expired").count(), 2);
+    assert_eq!(
+        db.get_events_for_ip("192.0.2.44", 20).await.unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn import_ties_and_lower_priority_have_one_stable_api_owner() {
+    let (app, db) = build_test_app().await;
+    let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
+    let seen = Utc::now() - Duration::minutes(1);
+    for (ip, reverse) in [("192.0.2.45", false), ("192.0.2.46", true)] {
+        let mut rows = vec![
+            json!({"ip":ip,"user":"zoe","source":"Radius","timestamp":seen,"mac":"00:00:00:00:00:02"}),
+            json!({"ip":ip,"user":"bob","source":"Radius","timestamp":seen,"mac":"00:00:00:00:00:01"}),
+            json!({"ip":ip,"user":"amy","source":"Manual","timestamp":Utc::now(),"mac":"00:00:00:00:00:03"}),
+        ];
+        if reverse {
+            rows.reverse();
+        }
+        let (status, body) = auth_post(
+            &app,
+            &cookie,
+            "/api/v2/import/events",
+            &json!({"events":rows}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["imported"], 3);
+        let (_, rows) = auth_get(&app, &cookie, &format!("/api/v1/mappings?search={ip}")).await;
+        let row = &rows["data"][0];
+        assert_eq!(row["selected_user"], "bob");
+        assert_eq!(row["source"], "Radius");
+        assert_eq!(row["last_seen"], json!(seen));
+        assert_eq!(row["mac"], "00:00:00:00:00:01");
+        assert_eq!(row["current_users"], json!(["amy", "bob", "zoe"]));
+        assert_eq!(
+            db.get_mapping(ip)
+                .await
+                .unwrap()
+                .unwrap()
+                .selected_user
+                .as_deref(),
+            Some("bob")
+        );
+        assert_eq!(db.get_events_for_ip(ip, 10).await.unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn source_priority_import_uses_current_policy_for_core_and_vpn() {
+    let (app, db) = build_test_app().await;
+    let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
+    let mut policy = serde_json::to_value(db.source_policy().await.unwrap()).unwrap();
+    policy["sources"][3]["priority"] = 9.into();
+    policy["sources"][3]["default_confidence"] = 61.into();
+    for (i, rule) in policy["vpn"].as_array_mut().unwrap().iter_mut().enumerate() {
+        rule["priority"] = 10.into();
+        rule["default_confidence"] = (70 + i).into();
+    }
+    db.replace_source_policy(trueid_common::db::SourcePolicyUpdate::parse(policy).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let now = Utc::now();
+    let import = "/api/v2/import/events";
+    let ip = "192.0.2.91";
+    let batch = json!({"events":[
+        {"ip":ip,"user":"network","source":"Radius","timestamp":now - Duration::seconds(1)},
+        {"ip":ip,"user":"manual","source":"Manual","timestamp":now},
+        {"ip":ip,"user":"typo","source":"Other"}
+    ]});
+    let (status, response) = auth_post(&app, &cookie, import, &batch).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["skipped"], 1);
+    let winner = db.get_mapping(ip).await.unwrap().unwrap();
+    assert_eq!(winner.selected_user.as_deref(), Some("manual"));
+    assert_eq!(winner.confidence_score, 61);
+    let mut changed = serde_json::to_value(db.source_policy().await.unwrap()).unwrap();
+    changed["sources"][3]["default_confidence"] = 99.into();
+    db.replace_source_policy(trueid_common::db::SourcePolicyUpdate::parse(changed).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, response) = auth_post(&app, &cookie, import, &batch).await;
+    assert_eq!(response["mapping_changes"], 0);
+    assert_eq!(
+        db.get_mapping(ip).await.unwrap().unwrap().confidence_score,
+        61
+    );
+    for (idx, source) in ["VpnAnyConnect", "vpn_globalprotect", "VpnFortinet"]
+        .iter()
+        .enumerate()
+    {
+        let ip = format!("192.0.2.{}", 92 + idx);
+        let body = json!({"mode":"historical","events":[
+            {"ip":ip,"user":"vpn","source":source,"timestamp":now - Duration::seconds(5)},
+            {"ip":ip,"user":"manual","source":"Manual","timestamp":now}
+        ]});
+        let (status, response) = auth_post(&app, &cookie, import, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["imported"], 2);
+        let (_, reply) = auth_get(&app, &cookie, &format!("/api/v1/mappings?search={ip}")).await;
+        assert_eq!(reply["data"][0]["selected_user"], "vpn");
+        assert_eq!(reply["data"][0]["confidence_score"], 70 + idx);
+    }
+}
+
+#[tokio::test]
+async fn both_import_modes_remain_silent_when_ownership_changes() {
+    let (app, db) = build_test_app().await;
+    let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
+    sqlx::raw_sql("INSERT INTO alert_rules(name,rule_type) VALUES ('changes','user_change');
+        INSERT INTO siem_targets(name,format,transport,host,port) VALUES ('logs','json','udp','127.0.0.1',514);")
+        .execute(db.pool()).await.unwrap();
+    for mode in ["current", "historical"] {
+        let now = Utc::now();
+        let body = json!({"mode":mode,"events":[
+            {"ip":"192.0.2.13","user":"first","source":"Manual","timestamp":now-Duration::seconds(2)},
+            {"ip":"192.0.2.13","user":"second","source":"Radius","timestamp":now}
+        ]});
+        let (status, result) = auth_post(&app, &cookie, "/api/v2/import/events", &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["imported"], 2);
+        let mapping = db.get_mapping("192.0.2.13").await.unwrap().unwrap();
+        assert_eq!(mapping.selected_user.as_deref(), Some("second"));
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM publication_outbox),
+              (SELECT count(*) FROM alert_history),(SELECT count(*) FROM conflicts)",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0, 0));
+        db.delete_mapping("192.0.2.13").await.unwrap();
+    }
+    assert_eq!(
+        db.get_events_for_ip("192.0.2.13", 10).await.unwrap().len(),
+        4
+    );
+}
+
+#[tokio::test]
 async fn test_import_events_success() {
     let (app, _) = build_test_app().await;
     let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
@@ -4540,6 +4890,19 @@ async fn test_metrics_accepts_viewer_session() {
     );
     let text = String::from_utf8(body).expect("metrics body should be UTF-8");
     assert!(text.contains("trueid_active_mappings 7"));
+}
+
+#[tokio::test]
+async fn metrics_accepts_bearer_header_without_query_credentials() {
+    let (engine, _handle) = spawn_mock_engine_metrics().await;
+    let (app, _) = build_test_app_with_settings(engine, Some("metrics-secret".to_string())).await;
+    let req = Request::builder()
+        .uri("/metrics")
+        .header("Authorization", "Bearer metrics-secret")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -6892,7 +7255,7 @@ async fn test_contract_export_csv_escapes_special_chars() {
     let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
 
     // Seed mapping with comma and quote in raw_data via user field
-    // Note: CSV user column takes first user, current_users uses semicolons.
+    // The CSV user column is the selected owner. current_users uses semicolons.
     // The csv_escape function handles RFC4180 quoting.
     let event = IdentityEvent {
         source: SourceType::Manual,
@@ -7293,7 +7656,13 @@ fn test_openapi_device_mapping_schema_guardrail() {
     let doc = openapi_text();
     let block = yaml_block(&doc, "DeviceMapping", 4);
 
-    for needle in &["current_users:", "country_code:", "city:", "tags:"] {
+    for needle in &[
+        "selected_user:",
+        "current_users:",
+        "country_code:",
+        "city:",
+        "tags:",
+    ] {
         assert!(
             block.contains(needle),
             "DeviceMapping schema must contain '{needle}'"
@@ -7585,4 +7954,73 @@ async fn test_delete_mapping_proxies_engine_no_content() {
     let (status, body) = auth_delete(&app, &cookie, "/api/v1/mappings/10.1.2.3").await;
     mock_handle.abort();
     assert_eq!(status, StatusCode::NO_CONTENT, "delete mapping: {body}");
+}
+
+#[tokio::test]
+async fn readiness_checks_http_json_and_deadlines_without_leaking_diagnostics() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let response_mode = mode.clone();
+    let engine = Router::new().route(
+        "/engine/ready",
+        get(move || {
+            let mode = response_mode.load(Ordering::Relaxed);
+            async move {
+                match mode {
+                    1 => (
+                        StatusCode::OK,
+                        r#"{"status":"unhealthy","detail":"private"}"#,
+                    ),
+                    2 => (StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"ready"}"#),
+                    3 => (StatusCode::OK, "not json"),
+                    4 => std::future::pending().await,
+                    _ => (StatusCode::OK, r#"{"status":"ready"}"#),
+                }
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, engine).await.unwrap() });
+    let (app, db) = build_test_app_with_engine_url(url).await;
+    for i in 0..=6 {
+        mode.store(i, Ordering::Relaxed);
+        if i == 6 {
+            db.close().await;
+        }
+        let request = |path| Request::builder().uri(path).body(Body::empty()).unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(request("/health"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            app.clone().oneshot(request("/ready")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let success = i == 0 || i == 5;
+        assert_eq!(
+            response.status(),
+            if success {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let status = if success { "ready" } else { "not_ready" };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"status":status})
+        );
+    }
+    server.abort();
 }

@@ -84,16 +84,22 @@ impl TrueIdClient {
         self.parse_json_response(resp).await
     }
 
-    /// Performs GET request and returns plain text body.
-    ///
-    /// Parameters: `path` - request path starting with `/`.
-    /// Returns: raw response body.
-    pub async fn get_text(&self, path: &str) -> Result<String, CliError> {
+    pub async fn export_response(&self, path: &str) -> Result<reqwest::Response, CliError> {
         let resp = self
             .request(reqwest::Method::GET, path, None)
             .await
-            .map_err(|e| CliError::new(format!("request failed: {e}"), false))?;
-        self.parse_text_response(resp).await
+            .map_err(|e| CliError::new(format!("request failed: {}", e.without_url()), false))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CliError::new(
+                format!("Export returned HTTP {status}. Discard any partial output."),
+                matches!(
+                    status,
+                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                ),
+            ));
+        }
+        Ok(resp)
     }
 
     /// Performs POST request with JSON body.
@@ -174,26 +180,5 @@ impl TrueIdClient {
         resp.json::<Value>()
             .await
             .map_err(|e| CliError::new(format!("invalid JSON response: {e}"), false))
-    }
-
-    /// Validates status code and parses text response body.
-    ///
-    /// Parameters: `resp` - HTTP response.
-    /// Returns: raw text body.
-    async fn parse_text_response(&self, resp: reqwest::Response) -> Result<String, CliError> {
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CliError::new(format!("response read failed: {e}"), false))?;
-        if !status.is_success() {
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return Err(CliError::auth(format!("HTTP {status}: {text}")));
-            }
-            return Err(CliError::new(format!("HTTP {status}: {text}"), false));
-        }
-        Ok(text)
     }
 }

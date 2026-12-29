@@ -89,19 +89,9 @@ fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
     if xff.is_empty() {
         return None;
     }
-    let entries: Vec<Option<IpAddr>> = xff
-        .split(',')
-        .map(|e| IpAddr::from_str(e.trim()).ok())
-        .collect();
-    // Rightmost non-loopback-ish/valid entry is normally the proxy-added
-    // client. Use the rightmost valid entry: proxies append the peer they saw,
-    // so the last element is the closest to the client.
-    for entry in entries.iter().rev() {
-        if let Some(ip) = entry {
-            return Some(*ip);
-        }
-    }
-    None
+    // Proxies append the peer they saw. Use the rightmost valid address.
+    xff.rsplit(',')
+        .find_map(|e| IpAddr::from_str(e.trim()).ok())
 }
 
 #[cfg(test)]

@@ -1,13 +1,19 @@
 # Rust build artifacts
 /target/
+/dist/
 
 # Local configuration (template: .env.example)
 .env
 
 # SQLite database (generated locally)
 *.db
+**/*.queue.sqlite3*
 *.db-shm
 *.db-wal
+*.db-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
 
 # Data directory
 data/
@@ -27,10 +33,9 @@ REPO_INFO.md
 security-reports/
 
 # Generated PKI material (scripts/gen-certs.sh) — never commit private keys
-certs/*.pem
-tls/*.pem
-certs/*.key
-tls/*.key
+certs/**
+tls/**
+acme.json
 !certs/.gitkeep
 !tls/.gitkeep
 

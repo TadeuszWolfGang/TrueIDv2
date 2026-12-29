@@ -60,14 +60,8 @@ impl ChannelConfig {
                 .map(|v| format!("Slack {v}"))
                 .unwrap_or_else(|| "Slack default channel".to_string()),
             Self::Teams { .. } => "Teams webhook configured".to_string(),
-            Self::Webhook { method, url, .. } => {
-                let m = method
-                    .as_deref()
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or("POST")
-                    .to_uppercase();
-                format!("{m} {url}")
-            }
+            // The path, userinfo and query can all contain credentials.
+            Self::Webhook { .. } => "Webhook configured".to_string(),
         }
     }
 }

@@ -636,6 +636,54 @@ pub fn start_firewall_push(db: Arc<Db>) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn expiration_excludes_inactive_logins_from_firewall_payload() {
+        let db = trueid_common::db::init_db("sqlite::memory:").await.unwrap();
+        let now: chrono::DateTime<Utc> = "2026-03-03T00:02:00Z".parse().unwrap();
+        for (ip, user, age) in [
+            ("192.0.2.10", "old-only", 20),
+            ("192.0.2.11", "old-shared", 5),
+            ("192.0.2.11", "still-active", 1),
+        ] {
+            db.upsert_mapping_at(
+                trueid_common::model::IdentityEvent {
+                    ip: ip.parse().unwrap(),
+                    user: user.into(),
+                    source: trueid_common::model::SourceType::Radius,
+                    timestamp: now - chrono::Duration::minutes(age),
+                    mac: None,
+                    confidence_score: 90,
+                    raw_data: String::new(),
+                },
+                None,
+                now - chrono::Duration::minutes(age),
+            )
+            .await
+            .unwrap();
+        }
+        let target = FirewallTarget {
+            id: 1,
+            name: "test".into(),
+            firewall_type: FirewallType::PanOs,
+            host: "localhost".into(),
+            port: 443,
+            username: None,
+            password: None,
+            verify_tls: true,
+            enabled: true,
+            push_interval_secs: 60,
+            subnet_filter: None,
+        };
+        assert_eq!(load_push_entries(&db, &target).await.unwrap().len(), 3);
+        db.deactivate_stale_at(5, now).await.unwrap();
+        let entries = load_push_entries(&db, &target).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        let payload = panos_xml_payload(&entries);
+        assert!(payload.contains("name=\"still-active\" ip=\"192.0.2.11\""));
+        assert!(!payload.contains("old-"));
+        assert!(!payload.contains("192.0.2.10"));
+    }
+
     #[test]
     fn test_panos_xml_payload_escapes_xml_attributes() {
         let xml = panos_xml_payload(&[PushEntry {

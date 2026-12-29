@@ -101,6 +101,10 @@ BACKUP_FILE="$BACKUP_DIR/trueid-$TIMESTAMP.db.gz"
 # Keep the online SQLite API: committed WAL data belongs in the snapshot.
 sqlite3 -readonly "$DB_PATH" ".backup '$RAW'" || fail 'Online backup failed'
 regular_file "$RAW" && [[ -s "$RAW" ]] || fail 'Empty or unsafe SQLite snapshot'
+# Only change the private snapshot. A standalone backup should open on a
+# read-only filesystem without SQLite needing to create a WAL or SHM file.
+MODE=$(sqlite3 -batch "$RAW" 'PRAGMA journal_mode=DELETE;') || fail 'Snapshot finalization failed'
+[[ "$MODE" = delete ]] || fail 'Snapshot still requires a journal'
 SQLITE_RAW=${RAW//%/%25}
 SQLITE_RAW=${SQLITE_RAW//\?/%3F}
 SQLITE_RAW=${SQLITE_RAW//#/%23}

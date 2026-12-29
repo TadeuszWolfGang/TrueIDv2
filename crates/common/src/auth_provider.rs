@@ -11,16 +11,15 @@ use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
 use crate::db::Db;
-use crate::db_auth::{hash_password, verify_password};
+use crate::db_auth::{hash_password_async, verify_password_async};
 use crate::model::User;
 
-/// Precomputed Argon2id hash used to equalize timing for unknown usernames
-/// (account-enumeration defense). Lazy so it inherits current hasher params.
-static DUMMY_PASSWORD_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-fn dummy_password_hash() -> &'static str {
-    DUMMY_PASSWORD_HASH
-        .get_or_init(|| hash_password("trueid-timing-equalizer", None).unwrap_or_default())
+// A missing user costs exactly one normal hash, even on the first request.
+async fn reject_unknown(password: &str, db: &Db) -> AuthResult {
+    match hash_password_async(password, db.pepper()).await {
+        Ok(_) => AuthResult::InvalidCredentials,
+        Err(_) => AuthResult::Busy,
+    }
 }
 
 // ── AuthResult ──────────────────────────────────────────────
@@ -31,8 +30,11 @@ pub enum AuthResult {
     Success(User),
     /// Wrong username or password.
     InvalidCredentials,
+    Busy,
     /// Account locked until the given timestamp.
-    AccountLocked { until: DateTime<Utc> },
+    AccountLocked {
+        until: DateTime<Utc>,
+    },
     /// Internal or provider error.
     Error(String),
 }
@@ -84,27 +86,24 @@ impl LocalAuthProvider {
 #[async_trait]
 impl AuthProvider for LocalAuthProvider {
     async fn authenticate(&self, username: &str, password: &str) -> AuthResult {
-        // 1) Look up user. Unknown users still pay a full Argon2 verification
-        // against a dummy hash so response timing cannot enumerate accounts.
         let user = match self.db.get_user_by_username(username).await {
             Ok(Some(u)) => u,
-            Ok(None) => {
-                let _ = verify_password(password, dummy_password_hash(), self.db.pepper());
-                return AuthResult::InvalidCredentials;
-            }
+            Ok(None) => return reject_unknown(password, &self.db).await,
             Err(e) => return AuthResult::Error(format!("DB error: {e:#}")),
         };
 
-        // 2) Check lockout.
+        let valid =
+            match verify_password_async(password, &user.password_hash, self.db.pepper()).await {
+                Ok(valid) => valid,
+                Err(_) => return AuthResult::Busy,
+            };
+        // A locked user still pays for one verification.
         if self.db.is_account_locked(&user) {
             return AuthResult::AccountLocked {
                 until: user.locked_until.unwrap_or_else(Utc::now),
             };
         }
 
-        // 3) Verify password.
-        let pepper = self.db.pepper();
-        let valid = verify_password(password, &user.password_hash, pepper).unwrap_or(false);
         if !valid {
             let _ = self.db.record_failed_login(username).await;
             return AuthResult::InvalidCredentials;
@@ -130,8 +129,7 @@ impl AuthProvider for LocalAuthProvider {
             .await?
             .ok_or_else(|| anyhow::anyhow!("User not found"))?;
 
-        let valid =
-            verify_password(current, &user.password_hash, self.db.pepper()).unwrap_or(false);
+        let valid = verify_password_async(current, &user.password_hash, self.db.pepper()).await?;
         if !valid {
             anyhow::bail!("Current password is incorrect");
         }
@@ -199,7 +197,7 @@ impl AuthProviderChain {
         // Look up user to find auth_source.
         let auth_source = match self.db.get_user_by_username(username).await {
             Ok(Some(u)) => u.auth_source.clone(),
-            Ok(None) => return AuthResult::InvalidCredentials,
+            Ok(None) => return reject_unknown(password, &self.db).await,
             Err(e) => return AuthResult::Error(format!("DB error: {e:#}")),
         };
 

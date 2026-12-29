@@ -1,41 +1,42 @@
-function parseSearchToFilter(search) {
-        var out = {};
-        if (!search) return out;
-        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(search)) {
-          out.ip = search;
-        } else if (/^[0-9a-fA-F:\-]{11,}$/.test(search)) {
-          out.mac = search;
-        } else if (/^[a-zA-Z0-9._@-]{2,}$/.test(search)) {
-          out.user = search;
-        } else {
-          out.q = search;
-        }
-        return out;
+function mappingFilters() {
+        var params = new URLSearchParams();
+        [['q','mappings-search'],['active','mappings-active'],['source','mappings-source']].forEach(function (pair) {
+          var value = document.getElementById(pair[1]).value;
+          if (value !== '') params.set(pair[0],value);
+        });
+        return params;
       }
 
-      async function loadMappingsStats() {
-        try {
-          var res = await fetch('/api/v1/stats', { credentials: 'include' });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          var data = await res.json();
-          var total = data.total_mappings || data.total || 0;
-          var active = data.active_mappings || data.active || 0;
-          var inactive = data.inactive_mappings || Math.max(0, total - active);
-          var sources = '';
-          if (data.source_counts && typeof data.source_counts === 'object') {
-            sources = Object.keys(data.source_counts).map(function (k) {
-              return k + ': ' + data.source_counts[k];
-            }).join(', ');
-          }
-          document.getElementById('mappings-stats').innerHTML =
-            '<span>Total: <strong>' + total + '</strong></span>' +
-            '<span>Active: <strong>' + active + '</strong></span>' +
-            '<span>Inactive: <strong>' + inactive + '</strong></span>' +
-            '<span>Sources: <strong>' + escapeHtml(sources || 'n/a') + '</strong></span>';
-        } catch (e) {
-          document.getElementById('mappings-stats').innerHTML =
-            '<span class="muted">No stats available.</span>';
+      function searchFilters() {
+        var params = new URLSearchParams();
+        ['q','ip','user','source'].forEach(function (key) {
+          var value = document.getElementById('search-' + key).value;
+          if (key !== 'q') value = value.trim();
+          if (value) params.set(key,value);
+        });
+        return params;
+      }
+
+      function renderMappingsStats(section) {
+        var stats = section.stats;
+        var el = document.getElementById('mappings-stats');
+        if (!stats) {
+          el.textContent = 'No stats available.';
+          return;
         }
+        var counts = stats.source_counts || {};
+        var sources = Object.keys(counts).map(function (k) {
+          return k + ': ' + counts[k];
+        }).join(', ');
+        el.innerHTML =
+          '<span>Total: <strong>' + Number(section.total) + '</strong></span>' +
+          '<span>Active: <strong>' + Number(stats.active) + '</strong></span>' +
+          '<span>Inactive: <strong>' + (section.total - stats.active) + '</strong></span>' +
+          '<span>Sources: <strong>' + escapeHtml(sources || 'n/a') + '</strong></span>';
+      }
+
+      function loadMappingsStats() {
+        return loadMappings(mappingsCurrentPage);
       }
 
       function renderMappingsTable(items) {
@@ -52,9 +53,9 @@ function parseSearchToFilter(search) {
           var ip = item.ip || '-';
           var mac = item.mac || '-';
           var vendor = item.vendor ? '<span class="vendor">' + escapeHtml(item.vendor) + '</span>' : '';
-          var users = Array.isArray(item.current_users) ? item.current_users : [];
+          var users = mappingUsers(item);
           var user = users.length ? users.join(', ') : '-';
-          var userPrimary = users.length ? users[0] : (item.user || '-');
+          var userPrimary = users[0] || '-';
           var groups = formatGroups(item.groups);
           var location = item.country_code
             ? ((countryCodeToFlag(item.country_code) ? countryCodeToFlag(item.country_code) + ' ' : '') +
@@ -90,20 +91,15 @@ function parseSearchToFilter(search) {
         el.innerHTML = html;
       }
 
-      async function loadMappings(page) {
+      var mappingRequest = null;
+
+      function loadMappings(page) {
         mappingsCurrentPage = page || 1;
         var status = document.getElementById('mappings-status');
-        var search = document.getElementById('mappings-search').value;
-        var source = document.getElementById('mappings-source').value;
-        var active = document.getElementById('mappings-active').value;
-        var params = new URLSearchParams({
-          scope: 'mappings',
-          page: String(mappingsCurrentPage),
-          limit: String(mappingsPerPage)
-        });
-        if (search) params.set('q', search);
-        if (source) params.set('source', source);
-        if (active !== '') params.set('active', active);
+        var params = mappingFilters();
+        params.set('scope','mappings');
+        params.set('page',String(mappingsCurrentPage));
+        params.set('limit',String(mappingsPerPage));
         if (!window.sortState || !window.sortState.mappings || !window.sortState.mappings.column) {
           params.set('sort', 'last_seen');
           params.set('order', 'desc');
@@ -114,46 +110,60 @@ function parseSearchToFilter(search) {
           sortQuery.forEach(function (value, key) { params.set(key, value); });
         }
 
+        var url = '/api/v2/search?' + params.toString();
+        if (mappingRequest && mappingRequest.url === url) {
+          mappingRequest.pending = true;
+          return mappingRequest.done;
+        }
+        if (mappingRequest) mappingRequest.controller.abort();
+        var request = { url: url, controller: new AbortController(), pending: false };
+        mappingRequest = request;
+        request.done = refreshMappings(request, status);
+        return request.done;
+      }
+
+      async function refreshMappings(request, status) {
         try {
-          var res = await fetch('/api/v2/search?' + params.toString(), { credentials: 'include' });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          var data = await res.json();
-          var section = data.mappings || { data: [], total: 0 };
-          renderMappingsTable(section.data || []);
-          renderMappingsPaging(data.page || mappingsCurrentPage, data.limit || mappingsPerPage, section.total || 0);
-          status.textContent = 'Last update: ' + new Date().toLocaleTimeString();
-          loadMappingsStats();
+          do {
+            request.pending = false;
+            var res = await fetch(request.url, { credentials: 'include', signal: request.controller.signal });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            var data = await res.json();
+            if (request !== mappingRequest) return;
+            var section = data.mappings || { data: [], total: 0 };
+            renderMappingsTable(section.data || []);
+            renderMappingsPaging(data.page || mappingsCurrentPage, data.limit || mappingsPerPage, section.total || 0);
+            renderMappingsStats(section);
+            status.textContent = 'Last update: ' + new Date().toLocaleTimeString();
+          } while (request.pending && request === mappingRequest);
         } catch (err) {
+          if (request !== mappingRequest) return;
           document.getElementById('mappings-body').innerHTML =
             '<tr><td colspan="10" class="generated-error">Failed: ' + escapeHtml(err.message) + '</td></tr>';
+          document.getElementById('mappings-stats').textContent = 'No stats available.';
+          document.getElementById('mappings-paging').textContent = '';
           status.textContent = 'Last update failed';
+          if (request.pending) {
+            mappingRequest = null;
+            return loadMappings(mappingsCurrentPage);
+          }
+        } finally {
+          if (mappingRequest === request) mappingRequest = null;
         }
       }
 
+      function exportUrl(kind, format) {
+        var params = kind === 'mappings' ? mappingFilters() : searchFilters();
+        params.set('format',format);
+        return '/api/v2/export/' + kind + '?' + params.toString();
+      }
+
       function exportMappings(format) {
-        var search = document.getElementById('mappings-search').value;
-        var source = document.getElementById('mappings-source').value;
-        var active = document.getElementById('mappings-active').value;
-        var params = new URLSearchParams({ format: format });
-        var parsed = parseSearchToFilter(search);
-        if (parsed.ip) params.set('ip', parsed.ip);
-        if (parsed.user) params.set('user', parsed.user);
-        if (parsed.mac) params.set('mac', parsed.mac);
-        if (parsed.q) params.set('q', parsed.q);
-        if (source) params.set('source', source);
-        if (active !== '') params.set('active', active);
-        window.location = '/api/v2/export/mappings?' + params.toString();
+        window.location = exportUrl('mappings',format);
       }
 
       function exportEvents(format) {
-        var params = new URLSearchParams({ format: format });
-        var ip = document.getElementById('search-ip').value.trim();
-        var user = document.getElementById('search-user').value.trim();
-        var source = document.getElementById('search-source').value;
-        if (ip) params.set('ip', ip);
-        if (user) params.set('user', user);
-        if (source) params.set('source', source);
-        window.location = '/api/v2/export/events?' + params.toString();
+        window.location = exportUrl('events',format);
       }
 
       function renderSearchPaging(page, perPage, total) {
@@ -167,21 +177,12 @@ function parseSearchToFilter(search) {
 
       async function doSearch(page) {
         searchCurrentPage = page || 1;
-        var params = new URLSearchParams({
-          page: String(searchCurrentPage),
-          limit: String(searchPerPage)
-        });
-        var q = document.getElementById('search-q').value;
-        var ip = document.getElementById('search-ip').value.trim();
-        var user = document.getElementById('search-user').value.trim();
+        var params = searchFilters();
+        params.set('page',String(searchCurrentPage));
+        params.set('limit',String(searchPerPage));
         var mac = document.getElementById('search-mac').value.trim();
-        var source = document.getElementById('search-source').value;
         var scope = document.getElementById('search-scope').value;
-        if (q) params.set('q', q);
-        if (ip) params.set('ip', ip);
-        if (user) params.set('user', user);
         if (mac) params.set('mac', mac);
-        if (source) params.set('source', source);
         if (scope) params.set('scope', scope);
         if (!window.sortState || !window.sortState.search || !window.sortState.search.column) {
           params.set('sort', 'timestamp');
@@ -214,9 +215,9 @@ function parseSearchToFilter(search) {
             var list = mappings.data || [];
             mappingsBody.innerHTML = list.length ? list.map(function (item) {
               var ipVal = item.ip || '-';
-              var users = Array.isArray(item.current_users) ? item.current_users : [];
+              var users = mappingUsers(item);
               var userVal = users.length ? users.join(', ') : '-';
-              var userPrimary = users.length ? users[0] : (item.user || '-');
+              var userPrimary = users[0] || '-';
               var groups = formatGroups(item.groups);
               var multiBadge = item.multi_user ? '<span class="multi-badge">🖥 multi</span>' : '';
               return '<tr>' +
@@ -400,7 +401,6 @@ function parseSearchToFilter(search) {
   if (typeof window.loadMappings === 'function') window.TrueID.loadMappings = window.loadMappings;
   if (typeof window.loadMappingsStats === 'function') window.TrueID.loadMappingsStats = window.loadMappingsStats;
   if (typeof window.openTimeline === 'function') window.TrueID.openTimeline = window.openTimeline;
-  if (typeof window.parseSearchToFilter === 'function') window.TrueID.parseSearchToFilter = window.parseSearchToFilter;
   if (typeof window.renderMappingsPaging === 'function') window.TrueID.renderMappingsPaging = window.renderMappingsPaging;
   if (typeof window.renderMappingsTable === 'function') window.TrueID.renderMappingsTable = window.renderMappingsTable;
   if (typeof window.renderSearchPaging === 'function') window.TrueID.renderSearchPaging = window.renderSearchPaging;

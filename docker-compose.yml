@@ -2,35 +2,33 @@ services:
   engine:
     build: .
     command: /usr/local/bin/trueid-engine
+    stop_grace_period: 45s
     working_dir: /app
     ports:
       - "${RADIUS_PORT:-1813}:1813/udp"
       - "${AD_SYSLOG_PORT:-5514}:5514/udp"
       - "${DHCP_SYSLOG_PORT:-5516}:5516/udp"
       - "${VPN_SYSLOG_PORT:-5518}:5518/udp"
-      # TLS ports (optional, only if TLS_CA_CERT is set)
-      # - "6514:6514"   # AD TLS
-      # - "6516:6516"   # DHCP TLS
+      # Optional agent listeners are in docker-compose.agents.yml.
     volumes:
       - trueid-data:/app/data
-      - ${TLS_CERT_DIR:-./tls}:/app/tls:ro
+    secrets: [config_encryption_key]
     environment:
+      CONFIG_ENCRYPTION_KEY_FILE: /run/secrets/config_encryption_key
       DATABASE_URL: "sqlite:///app/data/net-identity.db?mode=rwc"
+      TRUEID_SQLITE_JOURNAL_MODE: "${TRUEID_SQLITE_JOURNAL_MODE-wal}"
       RADIUS_BIND: "0.0.0.0:1813"
-      RADIUS_SECRET: "${RADIUS_SECRET}"
+      RADIUS_SECRET: "${RADIUS_SECRET:?Set RADIUS_SECRET to match the RADIUS accounting device}"
       AD_SYSLOG_BIND: "0.0.0.0:5514"
       DHCP_SYSLOG_BIND: "0.0.0.0:5516"
       VPN_SYSLOG_BIND: "0.0.0.0:5518"
       ADMIN_HTTP_BIND: "0.0.0.0:8080"
+      ENGINE_DRAIN_TIMEOUT_MS: "${ENGINE_DRAIN_TIMEOUT_MS:-30000}"
       ENGINE_SERVICE_TOKEN: "${ENGINE_SERVICE_TOKEN}"
       GEOIP_DB_PATH: "${GEOIP_DB_PATH:-}"
-      # TLS (optional)
-      TLS_CA_CERT: "${TLS_CA_CERT:-}"
-      TLS_SERVER_CERT: "${TLS_SERVER_CERT:-}"
-      TLS_SERVER_KEY: "${TLS_SERVER_KEY:-}"
       RUST_LOG: "${RUST_LOG:-info}"
     healthcheck:
-      test: ["CMD", "/usr/local/bin/trueid-probe", "tcp", "127.0.0.1:8080"]
+      test: ["CMD", "/usr/local/bin/trueid-probe", "engine-ready", "127.0.0.1:8080"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -42,25 +40,24 @@ services:
     command: /usr/local/bin/trueid-web
     working_dir: /app
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
     volumes:
       - trueid-data:/app/data
+    secrets: [config_encryption_key]
     environment:
+      CONFIG_ENCRYPTION_KEY_FILE: /run/secrets/config_encryption_key
       DATABASE_URL: "sqlite:///app/data/net-identity.db?mode=rwc"
+      TRUEID_SQLITE_JOURNAL_MODE: "${TRUEID_SQLITE_JOURNAL_MODE-wal}"
       HTTP_BIND: "0.0.0.0:3000"
       ASSETS_DIR: "/app/assets"
       ENGINE_API_URL: "http://engine:8080"
       ENGINE_SERVICE_TOKEN: "${ENGINE_SERVICE_TOKEN}"
       JWT_SECRET: "${JWT_SECRET}"
-      CONFIG_ENCRYPTION_KEY: "${CONFIG_ENCRYPTION_KEY}"
       METRICS_TOKEN: "${METRICS_TOKEN:-}"
       ARGON2_PEPPER: "${ARGON2_PEPPER:-}"
       TRUEID_ADMIN_USER: "${TRUEID_ADMIN_USER:-admin}"
       TRUEID_ADMIN_PASS: "${TRUEID_ADMIN_PASS:-}"
       TRUEID_DEV_MODE: "${TRUEID_DEV_MODE:-false}"
-      # TLS for web (optional, for HTTPS termination)
-      TLS_CERT: "${WEB_TLS_CERT:-}"
-      TLS_KEY: "${WEB_TLS_KEY:-}"
       RUST_LOG: "${RUST_LOG:-info}"
     depends_on:
       engine:
@@ -82,6 +79,10 @@ services:
   #     - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
   #   depends_on:
   #     - web
+
+secrets:
+  config_encryption_key:
+    environment: CONFIG_ENCRYPTION_KEY
 
 volumes:
   trueid-data:

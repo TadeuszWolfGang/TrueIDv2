@@ -4,12 +4,14 @@ After=trueid-engine.service
 Requires=trueid-engine.service
 
 [Service]
-Type=simple
+Type=exec
 User=trueid
 Group=trueid
 WorkingDirectory=/opt/trueid
 EnvironmentFile=/opt/trueid/.env
-ExecStart=/opt/trueid/bin/trueid-web
+UMask=0077
+ExecStartPre=/opt/trueid/current/scripts/check-systemd.sh
+ExecStart=/opt/trueid/current/bin/trueid-web
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15

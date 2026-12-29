@@ -1,0 +1,28 @@
+# Only for the disposable projects created by scripts/compose-validation.sh.
+# Require Compose 2.24.4+ to replace (rather than merge) published ports.
+x-owner: &owner
+  io.trueid.validation-run: "${TRUEID_RUN_ID:?missing validation run ID}"
+
+services:
+  engine:
+    labels: *owner
+    build:
+      labels: *owner
+    ports: !override []
+    volumes: !override
+      - trueid-data:/app/data
+    restart: "no"
+  web:
+    labels: *owner
+    build:
+      labels: *owner
+    ports: !override
+      - "127.0.0.1:${TRUEID_RUN_PORT:-0}:3000"
+    restart: "no"
+
+networks:
+  default:
+    labels: *owner
+volumes:
+  trueid-data:
+    labels: *owner

@@ -302,6 +302,7 @@ def _build_environment(fixture: _Fixture) -> None:
         "HOME": str(fixture.home_dir),
         "TMPDIR": str(fixture.tmp_dir),
         "TRUEID_DEV_MODE": "false",
+        "TRUEID_EMPTY_WEB_FIXTURE": "1",
         "HTTP_BIND": bind,
         "DATABASE_URL": db_url,
         "TRUEID_ADMIN_USER": "admin",

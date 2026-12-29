@@ -6,6 +6,55 @@ Synchronizes identity data from TrueID to Sycope for NetFlow enrichment.
 > lab Sycope appliance. CSV Lookup enrichment was confirmed end-to-end. Custom Index
 > injection is optional and appliance-version dependent.
 
+### Before enabling writes
+
+Keep `lookup_write_mode` set to `disabled` until testing on a disposable CSV lookup.
+Verify the ID, exact column order and string cells, including an empty table.
+If the detail response includes `file.hasMoreRows`, it must be the JSON
+boolean `false`. A partial CSV cannot safely replace the complete lookup,
+even with exclusive write access.
+Read a strong ETag, edit one row independently and confirm a stale If-Match
+is rejected without changing the edit. Enable `if_match` only after this check.
+For an unversioned appliance, use `exclusive` only after revoking competing
+write access and serializing all connector runs. This setting records an
+operational guarantee and takes no device lock. Stop the job before manual edits.
+An invalid response, a weak ETag or a conflict aborts the run. Review the current
+table before retrying. Never retry a saved replacement body.
+
+Pattern A requires the versioned mappings API. Every page requests active
+rows ordered by IP. A missing page, a different version or an invalid
+owner aborts the run before PUT. An empty complete result is authoritative.
+Only IPv4 is published. Persist and protect the connector's `state/` volume
+and run one instance per lookup. A per-source and destination file records
+the hashes of acknowledged rows. A pre-existing or externally edited row
+takes precedence over TrueID even for the same address. After an interrupted
+write or lost state, inspect orphaned rows as manual entries. Stop the
+connector and remove only verified stale generated rows to re-enrol them.
+A completed read is a point-in-time view. Changes after it appear on the next run.
+
+Pattern B requires a separate index with the additional string column `event_id`.
+Use a receiver that deduplicates on this key and acknowledges only complete
+batches. A crash after acknowledgement may repeat the batch. Plain append-only
+storage can contain duplicates. Leave this option disabled until tested.
+Progress is local to the configured source and index. Keep the same host spelling.
+An old timestamp cannot prove continuity. Stop the job, archive that state and
+reconcile with a new empty index starting at ID 0. If history has gaps or
+the cursor points ahead of a restored database, restore missing receipts and
+compare with the receiver before resuming. Never advance past a gap automatically.
+If missing history cannot be recovered, record the lost range and provision
+a reviewed cursor with the last acknowledged ID and its matching receipt.
+
+### Run status
+
+The admin panel checks presence of saved panel fields only. The external
+connector uses its own config.json. It writes state/last-run.json with UTC
+completion time, configuration source, counts and outcome (ok, empty, error).
+Inspect it on the connector host. Direct execution exits immediately with
+0 for a complete run, including an empty one, or 1 for an error. When the
+requested event index is unavailable, Pattern A still runs but the overall
+result is an error. Compose uses --scheduled to wait before restart on either
+outcome. No raw exception, credential or identity is included in the report.
+
 The supported default is **lookup-first mode**:
 
 - Pattern A is the primary validated path.
@@ -17,7 +66,7 @@ The supported default is **lookup-first mode**:
 ```
 TrueID (Rust/Axum, SQLite)
   → GET /api/v1/mappings
-  → GET /api/v1/events?since=<ts>
+  → GET /api/v1/events?after_id=<receipt number>
     → trueid_sync.py
       → Sycope Lookup API (Pattern A: CSV Lookup merge)
       → Sycope Index API  (Pattern B: optional event injection)
@@ -115,7 +164,7 @@ identity payloads.
 
 At startup, `trueid_sync.py` performs a lightweight preflight:
 
-1. Verify that the configured CSV lookup is reachable.
+1. Read and validate the CSV lookup once at replacement time.
 2. If Pattern B is enabled, verify that the appliance exposes Custom Index metadata.
 3. If the target Custom Index is missing or the API is unavailable, Pattern B is disabled
    for that run and Pattern A continues normally.
@@ -138,9 +187,15 @@ sudo systemctl enable --now trueid-sycope-sync.timer
 docker compose -f docker-compose.connector.yml up --build -d
 ```
 
-## Validated Lab Outcome
+## Verifying lookup updates
 
-The validated path in the lab was:
+Run the [exclusive write drill](../../docs/SYCOPE_LOOKUP_DRILL.md#próba-bez-wersjonowania)
+in an isolated lookup. Confirm that a repeated sync skips the write and that
+withdrawal removes only the connector's row. Check from a second session that
+the manual row survives every step. If the appliance provides no ETag, the
+drill cannot verify rejection of a stale If-Match header.
+
+A complete enrichment check includes the following steps.
 
 1. Windows AD events collected by the TrueID Agent.
 2. TrueID mapping synchronized into Sycope lookup `TrueID_Enrichment`.

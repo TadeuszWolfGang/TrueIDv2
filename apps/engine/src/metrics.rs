@@ -34,6 +34,73 @@ fn add_gauge_header(buf: &mut String, name: &str, help: &str) {
     buf.push_str(&format!("# TYPE {name} gauge\n"));
 }
 
+/// Offered frames include senders waiting for space. The committed count
+/// advances only after SQLite acknowledges the transaction.
+pub fn append_intake(buf: &mut String, counts: &trueid_common::intake::Counts) {
+    for (name, help, value) in [
+        (
+            "trueid_intake_received_total",
+            "Parsed network events offered to the queue",
+            counts.received,
+        ),
+        (
+            "trueid_intake_committed_total",
+            "Network events confirmed by SQLite",
+            counts.committed,
+        ),
+        (
+            "trueid_intake_failed_total",
+            "Failed network event transactions",
+            counts.failed,
+        ),
+        (
+            "trueid_intake_heartbeat_saved_total",
+            "TLS heartbeats confirmed by SQLite",
+            counts.heartbeat_saved,
+        ),
+        (
+            "trueid_intake_heartbeat_failed_total",
+            "TLS heartbeats rejected or not persisted",
+            counts.heartbeat_failed,
+        ),
+    ] {
+        add_counter_header(buf, name, help);
+        buf.push_str(&format!("{name} {value}\n"));
+    }
+    for (name, help, value) in [
+        (
+            "trueid_intake_waiting",
+            "Producers waiting for a queue slot",
+            counts.waiting,
+        ),
+        (
+            "trueid_intake_queued",
+            "Network events queued for SQLite",
+            counts.queued,
+        ),
+        (
+            "trueid_intake_in_flight",
+            "Network events being persisted",
+            counts.in_flight,
+        ),
+        (
+            "trueid_intake_heartbeat_pending",
+            "TLS heartbeats being persisted",
+            counts.heartbeat_pending,
+        ),
+        (
+            "trueid_engine_tasks",
+            "Live Tokio tasks",
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks() as u64,
+        ),
+    ] {
+        add_gauge_header(buf, name, help);
+        buf.push_str(&format!("{name} {value}\n"));
+    }
+}
+
 /// Generates Prometheus text metrics from runtime and DB state.
 ///
 /// Parameters: `adapter_stats` - live adapter counters, `pool` - database pool, `start_time` - engine boot instant.
@@ -52,10 +119,12 @@ pub async fn generate_metrics(
         .fetch_one(pool)
         .await
         .unwrap_or(0);
-    let alerts_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_history")
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0);
+    let alerts_total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM alert_history WHERE webhook_status IS NOT 'skipped'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
     let ldap_sync_users: i64 =
         sqlx::query_scalar("SELECT COALESCE(last_sync_count, 0) FROM ldap_config WHERE id = 1")
             .fetch_optional(pool)
@@ -108,8 +177,27 @@ pub async fn generate_metrics(
     );
     out.push_str(&format!("trueid_conflicts_total {conflicts_total}\n"));
 
-    add_counter_header(&mut out, "trueid_alerts_fired_total", "Total alerts fired");
+    add_counter_header(
+        &mut out,
+        "trueid_alerts_fired_total",
+        "Logged alerts excluding suppressed candidates",
+    );
     out.push_str(&format!("trueid_alerts_fired_total {alerts_total}\n"));
+
+    // Omit these gauges on query failure. An unreadable queue is not an empty one.
+    if let Ok((pending, retrying, oldest)) = sqlx::query_as::<_, (i64,i64,i64)>(
+        "SELECT count(*), count(last_error), coalesce(max(0,unixepoch()-unixepoch(min(created_at))),0)
+         FROM publication_outbox"
+    ).fetch_one(pool).await {
+        for (metric,help,value) in [
+            ("trueid_publications_pending","Unacknowledged publication jobs",pending),
+            ("trueid_publications_retrying","Publication jobs with a failed attempt",retrying),
+            ("trueid_publications_oldest_seconds","Age of the oldest unacknowledged publication",oldest),
+        ] {
+            add_gauge_header(&mut out,metric,help);
+            out.push_str(&format!("{metric} {value}\n"));
+        }
+    }
 
     add_counter_header(
         &mut out,
@@ -281,7 +369,17 @@ mod tests {
             events_total: 9,
         }];
 
+        sqlx::query("INSERT INTO publication_outbox (destination,target_id,target_hash,payload,created_at,last_error)
+            VALUES ('siem',1,'','{}',datetime('now','-60 seconds'),'retry')")
+            .execute(db.pool()).await.unwrap();
         let output = generate_metrics(&adapter_stats, db.pool(), Instant::now()).await;
+        assert!(output.contains("trueid_publications_pending 1"));
+        assert!(output.contains("trueid_publications_retrying 1"));
+        let age = output
+            .lines()
+            .find_map(|line| line.strip_prefix("trueid_publications_oldest_seconds "))
+            .unwrap();
+        assert!(age.parse::<i64>().unwrap() >= 60);
 
         assert!(output.contains("# HELP trueid_events_total Total identity events processed"));
         assert!(output.contains("trueid_events_total{source=\"radius\\nadapter\"} 9"));

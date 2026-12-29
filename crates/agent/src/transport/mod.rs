@@ -1,4 +1,4 @@
-//! Network transport: syslog formatting, TLS sender, ring buffer.
+//! Network transport: syslog formatting, TLS sender, bounded admission.
 
 pub mod buffer;
 pub mod syslog;

@@ -6,8 +6,8 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::net::{IpAddr, SocketAddr};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::Sender;
 use tracing::warn;
+use trueid_common::intake::EventSender;
 use trueid_common::model::{IdentityEvent, SourceType};
 
 const MAX_PACKET_SIZE: usize = 4096;
@@ -29,7 +29,7 @@ static DHCPACK_IFACE_REGEX: Lazy<Regex> = Lazy::new(|| {
 /// DHCP syslog listener that extracts leases from DHCPACK logs.
 pub struct DhcpLogsAdapter {
     bind_addr: SocketAddr,
-    sender: Sender<IdentityEvent>,
+    sender: EventSender,
 }
 
 impl DhcpLogsAdapter {
@@ -37,8 +37,11 @@ impl DhcpLogsAdapter {
     ///
     /// Parameters: `bind_addr` - UDP bind address, `sender` - event channel.
     /// Returns: configured `DhcpLogsAdapter`.
-    pub fn new(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> Self {
-        Self { bind_addr, sender }
+    pub fn new(bind_addr: SocketAddr, sender: impl Into<EventSender>) -> Self {
+        Self {
+            bind_addr,
+            sender: sender.into(),
+        }
     }
 
     /// Runs the UDP listener loop.
@@ -46,11 +49,22 @@ impl DhcpLogsAdapter {
     /// Parameters: none.
     /// Returns: `Ok(())` on graceful shutdown or an error.
     pub async fn run(&self) -> Result<()> {
+        self.run_with_ready(|| {}).await
+    }
+
+    /// Signals once all required sockets are bound. The signal is valid
+    /// only while this future is alive.
+    pub async fn run_with_ready(&self, on_bound: impl FnOnce()) -> Result<()> {
         let socket = UdpSocket::bind(self.bind_addr).await?;
+        on_bound();
         let mut buffer = vec![0_u8; MAX_PACKET_SIZE];
 
         loop {
-            let (len, peer) = socket.recv_from(&mut buffer).await?;
+            let (len, peer) = tokio::select! {
+                biased;
+                _ = self.sender.stopped() => return Ok(()),
+                result = socket.recv_from(&mut buffer) => result?,
+            };
             let message = &buffer[..len];
             match parse_event(message) {
                 Ok(Some(event)) => {

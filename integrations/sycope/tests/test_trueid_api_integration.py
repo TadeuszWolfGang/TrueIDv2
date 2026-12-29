@@ -29,7 +29,7 @@ class TrueIdApiIntegrationTests(unittest.TestCase):
         )
 
     def test_live_mappings_endpoint(self):
-        data = self.api.get_active_mappings()
+        data = self.api.get_mapping_snapshot()
 
         self.assertIsInstance(data, list)
 

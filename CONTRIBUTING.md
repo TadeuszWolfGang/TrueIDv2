@@ -8,6 +8,7 @@ Thanks for your interest in contributing! This document covers the basics.
 git clone <repo-url> && cd TrueID
 make setup
 make test
+make test-integration
 make lint
 ```
 
@@ -15,7 +16,7 @@ make lint
 
 - Rust 1.95.0 (pinned by `rust-toolchain.toml`; rustup installs it automatically)
 - SQLite 3
-- Docker + Docker Compose (for integration tests)
+- Docker with BuildKit for integration tests, plus Compose for stack validation
 - Python 3.11 only for the Sycope connector (`integrations/sycope/`)
 
 ## Dev Container (recommended)
@@ -42,8 +43,8 @@ by dev containers — test them via `docker compose up` with published ports.
 
 1. **Fork & branch** — create a feature branch from `main`.
 2. **Code** — make your changes.
-3. **Test** — run `make test` (unit + integration).
-4. **Lint** — run `make lint` (`cargo fmt --check` + `cargo clippy -D warnings`). CI enforces this.
+3. **Test** — run `make test` and `make test-integration`.
+4. **Lint** — run `make lint`. CI uses the same Make target.
 5. **Commit** — use clear, descriptive commit messages.
 6. **PR** — open a pull request against `main`.
 
@@ -78,9 +79,27 @@ To add a new migration:
 
 ## Tests
 
-- **Unit tests**: `cargo test --workspace`
-- **Integration tests**: `make test-integration` (requires a running instance)
-- **Smoke tests**: `make smoke-test` (curl-based, requires a running instance)
+- `make test` runs `cargo test --workspace --locked`. If Cargo is unavailable,
+  Docker BuildKit runs the same command with the pinned Rust toolchain.
+  The build reuses compiled dependencies and reruns the tests on each invocation.
+  The two live test binaries intentionally report their cases as ignored here.
+- `make test-integration` builds the web server and both test binaries in Docker.
+  The build needs network access for dependencies. The tests run with only
+  loopback networking. Each case uses the live acceptance fixture to provision
+  and clean up its own SQLite database, TLS server and temporary admin account.
+  The fixture supplies `TRUEID_TEST_URL`, `TRUEID_TEST_ADMIN_PASS` and TLS trust
+  settings. No running stack or local `.env` is needed.
+- Expect `auth_integration: 13/13 passed` and `rbac_matrix: 3/3 passed`.
+  The runner compares both the full and ignored inventories by name and checks
+  that each selected test actually passed. Update `REQUIRED` in
+  [check_integration.py](scripts/check_integration.py) with any intentional
+  case change. The separate `live-auth-acceptance` workflow also verifies
+  release build provenance and produces its own report.
+- `make lint` runs `cargo fmt --all -- --check` and
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`. It uses
+  the pinned toolchain through rustup, with a Docker fallback when Cargo
+  is unavailable.
+- `make smoke-test` uses curl against an already running instance.
 
 ## Reporting Issues
 

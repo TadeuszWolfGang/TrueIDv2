@@ -38,7 +38,7 @@ pub async fn count_events_by_period(
     let mut sql = format!(
         "SELECT {bucket_expr} AS bucket, COUNT(*) AS c
          FROM events
-         WHERE timestamp >= ? AND timestamp < ?"
+         WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND timestamp_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)"
     );
     if source.is_some() {
         sql.push_str(" AND source = ?");
@@ -83,7 +83,7 @@ pub async fn count_conflicts_by_period(
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {bucket_expr} AS bucket, COUNT(*) AS c
          FROM conflicts
-         WHERE detected_at >= ? AND detected_at < ?
+         WHERE detected_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND detected_at_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)
          GROUP BY bucket ORDER BY bucket ASC"
     )))
     .bind(start)
@@ -120,7 +120,7 @@ pub async fn count_alerts_by_period(
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {bucket_expr} AS bucket, COUNT(*) AS c
          FROM alert_history
-         WHERE fired_at >= ? AND fired_at < ?
+         WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND fired_at_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)
          GROUP BY bucket ORDER BY bucket ASC"
     )))
     .bind(start)
@@ -157,7 +157,7 @@ pub async fn count_firewall_pushes_by_period(
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {bucket_expr} AS bucket, COUNT(*) AS c
          FROM firewall_push_history
-         WHERE pushed_at >= ? AND pushed_at < ?
+         WHERE pushed_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND pushed_at_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)
          GROUP BY bucket ORDER BY bucket ASC"
     )))
     .bind(start)
@@ -188,7 +188,7 @@ pub async fn top_n_users(
         "events" => {
             "SELECT COALESCE(NULLIF(user, ''), 'unknown') AS label, COUNT(*) AS c
              FROM events
-             WHERE timestamp >= datetime('now', ? || ' days')
+             WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
              GROUP BY label
              ORDER BY c DESC
              LIMIT ?"
@@ -196,7 +196,7 @@ pub async fn top_n_users(
         "conflicts" => {
             "SELECT COALESCE(NULLIF(user_new, ''), NULLIF(user_old, ''), 'unknown') AS label, COUNT(*) AS c
              FROM conflicts
-             WHERE detected_at >= datetime('now', ? || ' days')
+             WHERE detected_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
              GROUP BY label
              ORDER BY c DESC
              LIMIT ?"
@@ -204,7 +204,7 @@ pub async fn top_n_users(
         "alerts" => {
             "SELECT COALESCE(NULLIF(user_name, ''), 'unknown') AS label, COUNT(*) AS c
              FROM alert_history
-             WHERE fired_at >= datetime('now', ? || ' days')
+             WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
              GROUP BY label
              ORDER BY c DESC
              LIMIT ?"
@@ -240,7 +240,7 @@ pub async fn top_n_ips(
         "events" => {
             "SELECT COALESCE(NULLIF(ip, ''), 'unknown') AS label, COUNT(*) AS c
              FROM events
-             WHERE timestamp >= datetime('now', ? || ' days')
+             WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
              GROUP BY label
              ORDER BY c DESC
              LIMIT ?"
@@ -248,7 +248,7 @@ pub async fn top_n_ips(
         "conflicts" => {
             "SELECT COALESCE(NULLIF(ip, ''), 'unknown') AS label, COUNT(*) AS c
              FROM conflicts
-             WHERE detected_at >= datetime('now', ? || ' days')
+             WHERE detected_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
              GROUP BY label
              ORDER BY c DESC
              LIMIT ?"
@@ -256,7 +256,7 @@ pub async fn top_n_ips(
         "alerts" => {
             "SELECT COALESCE(NULLIF(ip, ''), 'unknown') AS label, COUNT(*) AS c
              FROM alert_history
-             WHERE fired_at >= datetime('now', ? || ' days')
+             WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
              GROUP BY label
              ORDER BY c DESC
              LIMIT ?"
@@ -286,7 +286,7 @@ pub async fn source_distribution(pool: &SqlitePool, days: i64) -> Result<Vec<(St
     let rows = sqlx::query(
         "SELECT source, COUNT(*) AS c
          FROM events
-         WHERE timestamp >= datetime('now', ? || ' days')
+         WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
          GROUP BY source
          ORDER BY c DESC",
     )

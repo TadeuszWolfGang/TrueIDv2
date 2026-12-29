@@ -1,7 +1,7 @@
 //! Periodic heartbeat task — sends a syslog HEARTBEAT every 60 seconds.
 
+use crate::transport::buffer::Frame;
 use crate::transport::syslog;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::info;
@@ -12,7 +12,7 @@ use tracing::info;
 /// `stats` - shared sender counters, `interval` - heartbeat period.
 pub async fn run_heartbeat(
     hostname: String,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Frame>,
     stats: &crate::transport::tls_sender::SenderStats,
     interval: Duration,
 ) {
@@ -21,13 +21,24 @@ pub async fn run_heartbeat(
     loop {
         ticker.tick().await;
         let uptime = start.elapsed().as_secs();
-        let sent = stats.events_sent.load(Ordering::Relaxed);
-        let dropped = stats.events_dropped.load(Ordering::Relaxed);
-        let payload = syslog::format_heartbeat(&hostname, uptime, sent, dropped);
-        let frame = syslog::frame_octet_counting(&payload);
-        info!(uptime, sent, dropped, "Sending heartbeat");
-        if tx.send(frame).await.is_err() {
-            break; // Channel closed.
+        let counts = stats.snapshot();
+        let payload = format!(
+            "{} events_received={} events_pending={} events_retried={} peak_pending={}",
+            syslog::format_heartbeat(&hostname, uptime, counts.sent, counts.dropped),
+            counts.received,
+            counts.pending,
+            counts.retries,
+            counts.peak_pending
+        );
+        info!(
+            uptime,
+            ?counts,
+            "Agent counters, sent counts engine-confirmed commits"
+        );
+        if let Err(mpsc::error::TrySendError::Closed(_)) =
+            tx.try_send(Frame::heartbeat(syslog::frame_octet_counting(&payload)))
+        {
+            break;
         }
     }
 }

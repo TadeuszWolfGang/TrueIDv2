@@ -7,6 +7,7 @@ for indexes and lookups.
 """
 
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -129,6 +130,7 @@ class SycopeApi:
         url: str,
         json_payload: Optional[Dict[str, Any]] = None,
         operation_name: str = "API request",
+        if_match: Optional[str] = None,
     ) -> requests.Response:
         """
         Make an HTTP request with debug logging.
@@ -154,7 +156,8 @@ class SycopeApi:
             )
         elif method == "PUT":
             response = self.session.put(
-                url, json=json_payload, timeout=_REQUEST_TIMEOUT, allow_redirects=False
+                url, json=json_payload, timeout=_REQUEST_TIMEOUT, allow_redirects=False,
+                **({"headers": {"If-Match": if_match}} if if_match is not None else {})
             )
         elif method == "DELETE":
             response = self.session.delete(url, timeout=_REQUEST_TIMEOUT, allow_redirects=False)
@@ -216,14 +219,24 @@ class SycopeApi:
         url = f'{self.host}{self.api_endpoint}config-elements?offset=0&limit=2147483647&filter=category = "lookup.lookup"'
         response = self._make_request("GET", url, operation_name="Get lookups")
 
-        try:
-            all_data = response.json().get("data", [])
-            logger.debug(f"Found {len(all_data) if isinstance(all_data, list) else 0} lookups")
-        except ValueError:
-            logger.debug("Invalid JSON response")
-            raise SycopeApiError("Invalid JSON response when fetching lookups")
+        payload = self._lookup_json(response)
+        items = payload.get("data")
+        if not isinstance(items, list) or not all(isinstance(item, dict) and
+                isinstance(item.get("config"), dict) for item in items):
+            raise SycopeApiError("Invalid lookup list")
+        return items
 
-        return all_data if isinstance(all_data, list) else []
+    @staticmethod
+    def _lookup_json(response):
+        if response.status_code != 200:
+            raise SycopeApiError("Lookup request rejected", status_code=response.status_code)
+        try:
+            data = response.json()
+        except ValueError:
+            raise SycopeApiError("Invalid lookup JSON") from None
+        if not isinstance(data, dict) or data.get("status", 200) != 200:
+            raise SycopeApiError("Invalid lookup result")
+        return data
 
     def get_lookup(
         self,
@@ -251,6 +264,9 @@ class SycopeApi:
             logger.warning(f'Could not find lookup with the name "{lookup_name}"')
             return "0", {}
 
+        if (len(matching) != 1 or type(matching[0].get("id")) not in (int, str) or
+                not re.fullmatch(r"[a-zA-Z0-9_-]+", str(matching[0]["id"]))):
+            raise SycopeApiError("Ambiguous lookup name or invalid ID")
         lookup_id = matching[0]["id"]
         logger.debug(f"Found lookup ID: {lookup_id}")
 
@@ -264,17 +280,11 @@ class SycopeApi:
         url = f"{self.host}{self.api_endpoint}{endpoint}/{lookup_id}"
         response = self._make_request("GET", url, operation_name=f"Get lookup {lookup_name}")
 
-        try:
-            saved_lookup = response.json()
-        except ValueError:
-            logger.error("Invalid JSON response when fetching lookup")
-            return "0", {}
-
-        if isinstance(saved_lookup, dict):
-            return str(lookup_id), saved_lookup
-
-        logger.debug("Response was not a dictionary, returning empty result")
-        return "0", {}
+        saved_lookup = self._lookup_json(response)
+        if str(saved_lookup.get("id", lookup_id)) != str(lookup_id):
+            raise SycopeApiError("Lookup ID mismatch")
+        self.lookup_etag = response.headers.get("ETag")
+        return str(lookup_id), saved_lookup
 
     def create_lookup(
         self,
@@ -321,6 +331,7 @@ class SycopeApi:
         lookup_id: str,
         lookup: Dict[str, Any],
         lookup_type: str = "csvFile",
+        if_match: Optional[str] = None,
     ) -> None:
         """
         Update an existing lookup.
@@ -343,7 +354,10 @@ class SycopeApi:
         logger.debug(f"Using endpoint: {endpoint}")
 
         url = f"{self.host}{self.api_endpoint}{endpoint}/{lookup_id}"
-        response = self._make_request("PUT", url, json_payload=lookup, operation_name=f"Edit lookup {lookup_id}")
+        response = self._make_request("PUT", url, json_payload=lookup, operation_name=f"Edit lookup {lookup_id}",
+                                      if_match=if_match)
+        if response.status_code != 200:
+            raise SycopeApiError("Lookup update rejected", status_code=response.status_code)
 
         try:
             data = response.json()
@@ -351,7 +365,7 @@ class SycopeApi:
             logger.debug("Invalid JSON response")
             raise SycopeApiError("Invalid JSON response when editing lookup")
 
-        if data.get("status") == 200:
+        if isinstance(data, dict) and data.get("status") == 200:
             logger.info(f'Data in the Lookup ID "{lookup_id}" has been successfully modified')
             return
 
@@ -665,7 +679,7 @@ class SycopeApi:
             logger.debug("Invalid JSON response")
             raise SycopeApiError("Invalid JSON response when injecting data")
 
-        if data.get("status") == 200:
+        if response.status_code == 200 and isinstance(data, dict) and data.get("status") == 200:
             logger.info(f"Successfully injected {len(rows)} rows into '{index_name}'")
             return data
 

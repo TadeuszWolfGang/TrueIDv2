@@ -3,6 +3,7 @@
 use axum::http::StatusCode;
 use std::sync::Arc;
 use trueid_common::db::Db;
+pub use trueid_common::db_auth::AuditPrincipal;
 
 use crate::error::ApiError;
 use crate::{error, AppState};
@@ -25,15 +26,19 @@ pub(crate) fn require_db<'a>(
     })
 }
 
-/// Writes audit log entry for the authenticated user's action.
-///
-/// Parameters: `db` - database handle, `auth` - authenticated user, `action` - audit action name, `target_id` - optional target resource id, `details` - optional additional details.
-/// Returns: none.
+impl<'a> From<&'a crate::middleware::AuthUser> for AuditPrincipal<'a> {
+    fn from(auth: &'a crate::middleware::AuthUser) -> Self {
+        Self {
+            user_id: Some(auth.user_id),
+            username: &auth.username,
+            principal_type: &auth.principal_type,
+        }
+    }
+}
+
 pub async fn audit_principal(
     db: &Db,
-    user_id: Option<i64>,
-    username: &str,
-    principal_type: &str,
+    principal: AuditPrincipal<'_>,
     action: &str,
     target_id: Option<&str>,
     details: Option<&str>,
@@ -41,16 +46,7 @@ pub async fn audit_principal(
     request_id: Option<&str>,
 ) {
     let _ = db
-        .write_audit_log(
-            user_id,
-            username,
-            principal_type,
-            action,
-            target_id,
-            details,
-            ip,
-            request_id,
-        )
+        .write_audit_log(principal, action, target_id, details, ip, request_id)
         .await;
 }
 
@@ -67,9 +63,7 @@ pub(crate) async fn audit(
 ) {
     audit_principal(
         db,
-        Some(auth.user_id),
-        &auth.username,
-        &auth.principal_type,
+        auth.into(),
         action,
         target_id,
         details,
@@ -93,7 +87,17 @@ pub(crate) async fn audit_system(
     request_id: Option<&str>,
 ) {
     audit_principal(
-        db, None, username, "system", action, target_id, details, ip, request_id,
+        db,
+        AuditPrincipal {
+            user_id: None,
+            username,
+            principal_type: "system",
+        },
+        action,
+        target_id,
+        details,
+        ip,
+        request_id,
     )
     .await;
 }

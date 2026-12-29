@@ -5,6 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+trueid-agent-wire = { path = "../agent-wire" }
 aes-gcm = "0.11"
 anyhow = { workspace = true }
 argon2 = "0.6"
@@ -17,10 +18,10 @@ serde_json = { workspace = true }
 sha2 = "0.11"
 sqlx = { workspace = true }
 subtle = "2"
+tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
 criterion = { version = "0.8", features = ["async_tokio"] }
 
 [[bench]]

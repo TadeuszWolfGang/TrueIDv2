@@ -147,7 +147,7 @@ async fn load_due_switches(db: &Db) -> Result<Vec<SwitchConfig>> {
 ///
 /// Parameters: `sw` - switch config with decrypted community.
 /// Returns: poll result with discovered entries or error.
-pub(crate) async fn poll_switch(sw: &SwitchConfig) -> PollResult {
+async fn poll_switch(sw: &SwitchConfig) -> PollResult {
     let ip = sw.ip.clone();
     let community = sw.community.clone();
     let port = sw.port;
@@ -237,10 +237,8 @@ fn walk_table_u32(sess: &mut SyncSession, base_oid: &[u32]) -> Result<HashMap<Ve
         }
         let suffix = oid_vec[base_oid.len()..].to_vec();
         match value {
-            Value::Integer(v) => {
-                if v >= 0 {
-                    result.insert(suffix, v as u32);
-                }
+            Value::Integer(v) if v >= 0 => {
+                result.insert(suffix, v as u32);
             }
             Value::Unsigned32(v) | Value::Counter32(v) | Value::Timeticks(v) => {
                 result.insert(suffix, v);

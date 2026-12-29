@@ -39,6 +39,30 @@ class FakeSession:
 
 
 class TrueIdApiTests(unittest.TestCase):
+    def test_snapshot_validation(self):
+        rows = sorted([{"ip": f"192.0.2.{i}", "is_active": True, "selected_user": "user"}
+                       for i in range(1, 202)], key=lambda row: row["ip"])
+        first = dict(data=rows[:200], snapshot="a", total=201, per_page=200, page=1)
+        last = dict(first, page=2, data=rows[200:])
+        session = FakeSession([FakeResponse(first), FakeResponse(last)])
+        api = TrueIdApi(session, host="https://trueid.local")
+        self.assertEqual(api.get_mapping_snapshot(), rows)
+        self.assertEqual(session.calls[1]["params"], dict(active="true", sort="ip", order="asc", page=2, per_page=200))
+        for bad in (dict(last, snapshot="b"), dict(last, total=202), dict(last, data=[]),
+                    dict(last, data=[rows[0]]), dict(last, page=1), {}, dict(last, data=[{}])):
+            session.responses = [FakeResponse(first), FakeResponse(bad)]
+            with self.assertRaises(ValueError):
+                api.get_mapping_snapshot()
+        from unittest.mock import Mock
+        import requests
+        failed = Mock(status_code=503)
+        failed.raise_for_status.side_effect = requests.HTTPError()
+        session.responses = [FakeResponse(first), failed]
+        with self.assertRaises(requests.HTTPError):
+            api.get_mapping_snapshot()
+        session.responses = [FakeResponse(dict(first, total=0, data=[]))]
+        self.assertEqual(api.get_mapping_snapshot(), [])
+
     def test_sets_x_api_key_header(self):
         session = FakeSession()
 
@@ -73,6 +97,13 @@ class TrueIdApiTests(unittest.TestCase):
         data = api.get_active_mappings()
 
         self.assertEqual(data, [{"ip": "10.50.0.100", "user": "jan.test"}])
+
+    def test_expired_mapping_is_not_forwarded_to_lookup(self):
+        live = {"ip": "192.0.2.1", "current_users": ["live"], "is_active": True}
+        stale = {"ip": "192.0.2.2", "current_users": ["former"], "is_active": False}
+        for payload in ([stale, live], {"data": [live, stale], "total": 2}):
+            api = TrueIdApi(session=FakeSession([FakeResponse(payload)]), host="https://trueid.local")
+            self.assertEqual(api.get_active_mappings(), [live])
 
     def test_get_events_since_passes_since_and_unwraps_data_envelope(self):
         response = FakeResponse({"data": [{"id": 1, "ip": "10.50.0.100"}]})

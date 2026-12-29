@@ -130,14 +130,6 @@ struct MacTimelineResponse {
     ip_history_truncated: bool,
 }
 
-/// Bind parameter type for dynamic SQL.
-#[derive(Debug, Clone)]
-enum BindParam {
-    Text(String),
-    DateTime(DateTime<Utc>),
-    I64(i64),
-}
-
 const DEFAULT_TIMELINE_LIMIT: u32 = 100;
 const MAX_TIMELINE_LIMIT: u32 = 500;
 const MAX_DEPRECATED_OFFSET: u64 = 50_000;
@@ -324,22 +316,44 @@ fn decode_mac_mapping_cursor(raw: &str, request_id: &str) -> Result<MacMappingCu
     })
 }
 
-/// Applies dynamic bind parameters to a SQLx query.
-///
-/// Parameters: `query` - SQL query object, `binds` - bind values in placeholder order.
-/// Returns: query with all binds attached.
-fn apply_binds<'q>(
-    mut query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
-    binds: &'q [BindParam],
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
-    for bind in binds {
-        query = match bind {
-            BindParam::Text(v) => query.bind(v),
-            BindParam::DateTime(v) => query.bind(v),
-            BindParam::I64(v) => query.bind(v),
-        };
-    }
-    query
+// The generated UTC key (0036) supplies the correct second for SQLite
+// timestamps and RFC3339 offsets. It rounds fractions to milliseconds, so
+// retain the original digits for exact bounds, cursor order and ties.
+// Only the two literal column names and static projections enter the SQL.
+fn event_key(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+macro_rules! event_query {
+    ($field:literal, $value:expr, $from:expr, $to:expr, $select:literal $(,)?) => {
+        sqlx::query(concat!(
+            "WITH scoped AS (
+                SELECT id, ip, user, source, timestamp_utc,
+                    CASE WHEN substr(timestamp,20,1) <> '.' THEN ''
+                         WHEN substr(timestamp,-6,1) IN ('+','-')
+                             THEN substr(timestamp,21,length(timestamp)-26)
+                         ELSE rtrim(substr(timestamp,21),'Zz')
+                    END AS fraction
+                FROM events
+                WHERE ",
+            $field,
+            " = ?1
+                  AND timestamp_utc BETWEEN (substr(?2,1,19) || '.000Z')
+                                        AND (substr(?3,1,19) || '.999Z')
+            ), normalized AS (
+                SELECT id, ip, user, source,
+                       substr(timestamp_utc,1,19) || '.' ||
+                       substr(fraction || '000000000',1,9) || 'Z' AS event_time
+                FROM scoped
+            ), history AS (
+                SELECT * FROM normalized WHERE event_time BETWEEN ?2 AND ?3
+            ) ",
+            $select
+        ))
+        .bind($value)
+        .bind(event_key($from))
+        .bind(event_key($to))
+    };
 }
 
 /// Fetches one IP event page using keyset pagination by default and offset only for deprecated page>1 fallback.
@@ -356,54 +370,21 @@ async fn fetch_ip_event_page(
     deprecated_offset: Option<i64>,
     cursor: Option<&EventCursor>,
 ) -> Result<(Vec<IpTimelineEvent>, Option<String>), sqlx::Error> {
-    let rows = if let Some(cursor) = cursor {
-        sqlx::query(
-            "SELECT id, user, source, timestamp
-             FROM events
-             WHERE ip = ? AND timestamp >= ? AND timestamp <= ?
-               AND (timestamp < ? OR (timestamp = ? AND id < ?))
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?",
-        )
-        .bind(ip)
-        .bind(from_dt)
-        .bind(to_dt)
-        .bind(cursor.timestamp)
-        .bind(cursor.timestamp)
-        .bind(cursor.id)
-        .bind(i64::from(limit) + 1)
-        .fetch_all(pool)
-        .await?
-    } else if let Some(offset) = deprecated_offset {
-        sqlx::query(
-            "SELECT id, user, source, timestamp
-             FROM events
-             WHERE ip = ? AND timestamp >= ? AND timestamp <= ?
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ? OFFSET ?",
-        )
-        .bind(ip)
-        .bind(from_dt)
-        .bind(to_dt)
-        .bind(i64::from(limit) + 1)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT id, user, source, timestamp
-             FROM events
-             WHERE ip = ? AND timestamp >= ? AND timestamp <= ?
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?",
-        )
-        .bind(ip)
-        .bind(from_dt)
-        .bind(to_dt)
-        .bind(i64::from(limit) + 1)
-        .fetch_all(pool)
-        .await?
-    };
+    let rows = event_query!(
+        "ip",
+        ip,
+        from_dt,
+        to_dt,
+        "SELECT id, ip, user, source, event_time AS timestamp FROM history
+         WHERE ?4 IS NULL OR (event_time, id) < (?4, ?5)
+         ORDER BY event_time DESC, id DESC LIMIT ?6 OFFSET ?7",
+    )
+    .bind(cursor.map(|c| event_key(c.timestamp)))
+    .bind(cursor.map(|c| c.id))
+    .bind(i64::from(limit) + 1)
+    .bind(deprecated_offset.unwrap_or_default())
+    .fetch_all(pool)
+    .await?;
 
     let mut events = Vec::with_capacity(rows.len().min(limit as usize));
     for row in rows {
@@ -411,7 +392,7 @@ async fn fetch_ip_event_page(
             id: row.try_get("id").unwrap_or(0),
             user: row.try_get("user").unwrap_or_default(),
             source: row.try_get("source").unwrap_or_default(),
-            timestamp: row.try_get("timestamp").unwrap_or_else(|_| Utc::now()),
+            timestamp: row.try_get("timestamp")?,
         });
     }
 
@@ -441,54 +422,21 @@ async fn fetch_user_event_page(
     deprecated_offset: Option<i64>,
     cursor: Option<&EventCursor>,
 ) -> Result<(Vec<UserTimelineEvent>, Option<String>), sqlx::Error> {
-    let rows = if let Some(cursor) = cursor {
-        sqlx::query(
-            "SELECT id, ip, source, timestamp
-             FROM events
-             WHERE user = ? AND timestamp >= ? AND timestamp <= ?
-               AND (timestamp < ? OR (timestamp = ? AND id < ?))
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?",
-        )
-        .bind(user)
-        .bind(from_dt)
-        .bind(to_dt)
-        .bind(cursor.timestamp)
-        .bind(cursor.timestamp)
-        .bind(cursor.id)
-        .bind(i64::from(limit) + 1)
-        .fetch_all(pool)
-        .await?
-    } else if let Some(offset) = deprecated_offset {
-        sqlx::query(
-            "SELECT id, ip, source, timestamp
-             FROM events
-             WHERE user = ? AND timestamp >= ? AND timestamp <= ?
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ? OFFSET ?",
-        )
-        .bind(user)
-        .bind(from_dt)
-        .bind(to_dt)
-        .bind(i64::from(limit) + 1)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT id, ip, source, timestamp
-             FROM events
-             WHERE user = ? AND timestamp >= ? AND timestamp <= ?
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?",
-        )
-        .bind(user)
-        .bind(from_dt)
-        .bind(to_dt)
-        .bind(i64::from(limit) + 1)
-        .fetch_all(pool)
-        .await?
-    };
+    let rows = event_query!(
+        "user",
+        user,
+        from_dt,
+        to_dt,
+        "SELECT id, ip, user, source, event_time AS timestamp FROM history
+         WHERE ?4 IS NULL OR (event_time, id) < (?4, ?5)
+         ORDER BY event_time DESC, id DESC LIMIT ?6 OFFSET ?7",
+    )
+    .bind(cursor.map(|c| event_key(c.timestamp)))
+    .bind(cursor.map(|c| c.id))
+    .bind(i64::from(limit) + 1)
+    .bind(deprecated_offset.unwrap_or_default())
+    .fetch_all(pool)
+    .await?;
 
     let mut events = Vec::with_capacity(rows.len().min(limit as usize));
     for row in rows {
@@ -496,7 +444,7 @@ async fn fetch_user_event_page(
             id: row.try_get("id").unwrap_or(0),
             ip: row.try_get("ip").unwrap_or_default(),
             source: row.try_get("source").unwrap_or_default(),
-            timestamp: row.try_get("timestamp").unwrap_or_else(|_| Utc::now()),
+            timestamp: row.try_get("timestamp")?,
         });
     }
 
@@ -564,16 +512,12 @@ pub async fn timeline_ip(
         vendor: row.try_get("vendor").ok(),
     });
 
-    let count_sql = "SELECT COUNT(*) as c
-                     FROM events
-                     WHERE ip = ? AND timestamp >= ? AND timestamp <= ?";
-    let total_row = apply_binds(
-        sqlx::query(count_sql),
-        &[
-            BindParam::Text(ip.clone()),
-            BindParam::DateTime(from_dt),
-            BindParam::DateTime(to_dt),
-        ],
+    let total_row = event_query!(
+        "ip",
+        &ip,
+        from_dt,
+        to_dt,
+        "SELECT COUNT(*) as c FROM history"
     )
     .fetch_one(db.pool())
     .await
@@ -609,21 +553,15 @@ pub async fn timeline_ip(
     })?;
     let transition_limit = auxiliary_limit(limit, MAX_USER_CHANGES);
 
-    let transitions_rows = apply_binds(
-        sqlx::query(
-            "SELECT id, user, source, timestamp
-             FROM events
-             WHERE ip = ? AND timestamp >= ? AND timestamp <= ?
-             ORDER BY timestamp ASC
-             LIMIT ?",
-        ),
-        &[
-            BindParam::Text(ip.clone()),
-            BindParam::DateTime(from_dt),
-            BindParam::DateTime(to_dt),
-            BindParam::I64(transition_limit),
-        ],
+    let transitions_rows = event_query!(
+        "ip",
+        &ip,
+        from_dt,
+        to_dt,
+        "SELECT id, user, source, event_time AS timestamp
+         FROM history ORDER BY event_time ASC, id ASC LIMIT ?4",
     )
+    .bind(transition_limit)
     .fetch_all(db.pool())
     .await
     .map_err(|e| {
@@ -722,7 +660,7 @@ pub async fn timeline_user(
         "SELECT ip, mac, source, last_seen, vendor
          FROM mappings
          WHERE user = ? AND is_active = true
-         ORDER BY last_seen DESC
+         ORDER BY last_seen_utc DESC
          LIMIT ?",
     )
     .bind(&user)
@@ -749,17 +687,12 @@ pub async fn timeline_user(
         });
     }
 
-    let total_row = apply_binds(
-        sqlx::query(
-            "SELECT COUNT(*) as c
-             FROM events
-             WHERE user = ? AND timestamp >= ? AND timestamp <= ?",
-        ),
-        &[
-            BindParam::Text(user.clone()),
-            BindParam::DateTime(from_dt),
-            BindParam::DateTime(to_dt),
-        ],
+    let total_row = event_query!(
+        "user",
+        &user,
+        from_dt,
+        to_dt,
+        "SELECT COUNT(*) as c FROM history"
     )
     .fetch_one(db.pool())
     .await
@@ -795,22 +728,14 @@ pub async fn timeline_user(
     })?;
     let ip_history_limit = auxiliary_limit(limit, MAX_USER_IP_HISTORY);
 
-    let distinct_rows = apply_binds(
-        sqlx::query(
-            "SELECT ip
-             FROM events
-             WHERE user = ? AND timestamp >= ? AND timestamp <= ?
-             GROUP BY ip
-             ORDER BY MAX(timestamp) DESC, ip ASC
-             LIMIT ?",
-        ),
-        &[
-            BindParam::Text(user.clone()),
-            BindParam::DateTime(from_dt),
-            BindParam::DateTime(to_dt),
-            BindParam::I64(ip_history_limit),
-        ],
+    let distinct_rows = event_query!(
+        "user",
+        &user,
+        from_dt,
+        to_dt,
+        "SELECT ip FROM history GROUP BY ip ORDER BY MAX(event_time) DESC, ip ASC LIMIT ?4",
     )
+    .bind(ip_history_limit)
     .fetch_all(db.pool())
     .await
     .map_err(|e| {
@@ -889,11 +814,11 @@ pub async fn timeline_mac(
              FROM mappings
              WHERE mac = ?
                AND (
-                    last_seen < ?
-                    OR (last_seen = ? AND ip < ?)
-                    OR (last_seen = ? AND ip = ? AND user < ?)
+                    last_seen_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)
+                    OR (last_seen_utc = strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND ip < ?)
+                    OR (last_seen_utc = strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND ip = ? AND user < ?)
                )
-             ORDER BY last_seen DESC, ip DESC, user DESC
+             ORDER BY last_seen_utc DESC, ip DESC, user DESC
              LIMIT ?",
         )
         .bind(&mac)
@@ -911,7 +836,7 @@ pub async fn timeline_mac(
             "SELECT ip, user, source, last_seen, is_active
              FROM mappings
              WHERE mac = ?
-             ORDER BY last_seen DESC, ip DESC, user DESC
+             ORDER BY last_seen_utc DESC, ip DESC, user DESC
              LIMIT ? OFFSET ?",
         )
         .bind(&mac)
@@ -924,7 +849,7 @@ pub async fn timeline_mac(
             "SELECT ip, user, source, last_seen, is_active
              FROM mappings
              WHERE mac = ?
-             ORDER BY last_seen DESC, ip DESC, user DESC
+             ORDER BY last_seen_utc DESC, ip DESC, user DESC
              LIMIT ?",
         )
         .bind(&mac)
@@ -967,7 +892,7 @@ pub async fn timeline_mac(
          FROM mappings
          WHERE mac = ?
          GROUP BY ip
-         ORDER BY MAX(last_seen) DESC, ip ASC
+         ORDER BY MAX(last_seen_utc) DESC, ip ASC
          LIMIT ?",
     )
     .bind(&mac)

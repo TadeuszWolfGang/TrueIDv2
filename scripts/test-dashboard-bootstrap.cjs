@@ -43,6 +43,7 @@ function createDashboard({ sessionStatus = 200, streamError = null } = {}) {
     setInterval: () => 1,
     clearInterval() {},
     setTimeout: () => 1,
+    AbortController,
     URLSearchParams,
     async fetch(url, options) {
       requests.push({ url, options });
@@ -135,4 +136,40 @@ test('dashboard initialization errors are reported without sensitive error detai
   assert.equal(dashboard.errors[0].length, 1);
   assert.match(dashboard.errors[0][0], /Dashboard initialization failed/);
   assert.ok(!JSON.stringify(dashboard.errors).includes(sensitiveDetail));
+});
+
+test('mapping links use the selected owner even when another session sorts first', () => {
+  const { mappingUsers } = createDashboard().context;
+  const users = ['alice', 'zoe'];
+  assert.deepEqual([...mappingUsers({ selected_user: 'zoe', current_users: users })], ['zoe', 'alice']);
+  assert.deepEqual(users, ['alice', 'zoe']);
+  assert.deepEqual([...mappingUsers({ current_users: users })], users);
+  assert.deepEqual([...mappingUsers({ selected_user: 'zoe', is_active: false })], []);
+});
+
+test('mapping refresh keeps one queued read and ignores superseded failures', async () => {
+  const view = createDashboard();
+  view.loadMappings();
+  const ui = view.context;
+  const queued = [];
+  ui.fetch = (url, opts) => new Promise(resolve => queued.push({url, resolve, signal: opts.signal}));
+  const stale = ui.loadMappings(1);
+  view.elements.get('mappings-search').value = 'new';
+  const current = ui.loadMappings(1);
+  assert.ok(queued[0].signal.aborted);
+  for (let n = 0; n < 20; n++) ui.handleMappingUpdate({});
+  assert.equal(queued.length, 2);
+  const success = {ok: true, json: async () => ({mappings: {data: [], total: 0,
+    stats: {active: 0, source_counts: {}}}})};
+  queued[1].resolve(success);
+  await flushTasks();
+  assert.equal(queued.length, 3);
+  assert.equal(queued[2].url, queued[1].url);
+  queued[2].resolve(success);
+  await current;
+  queued[0].resolve({ok: false, status: 500});
+  await stale;
+  assert.equal(queued.length, 3);
+  assert.match(view.elements.get('mappings-status').textContent, /Last update:/);
+  assert.match(view.elements.get('mappings-stats').innerHTML, /Total/);
 });

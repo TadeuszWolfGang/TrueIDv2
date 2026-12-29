@@ -15,7 +15,7 @@ use tabled::builder::Builder;
 /// Parameters: `cli` - parsed CLI options and command.
 /// Returns: success or CLI error.
 pub async fn run(cli: Cli) -> Result<(), CliError> {
-    let client = TrueIdClient::new(&cli.url, cli.api_key.as_deref());
+    let client = std::cell::LazyCell::new(|| TrueIdClient::new(&cli.url, cli.api_key.as_deref()));
     match cli.command {
         Commands::Lookup { ip } => cmd_lookup(&client, &cli.format, &ip).await,
         Commands::Search {
@@ -42,10 +42,10 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Status => cmd_status(&client, &cli.format).await,
         Commands::Stats => cmd_stats(&client, &cli.format).await,
         Commands::Users { cmd } => cmd_users(&client, &cli.format, cmd).await,
-        Commands::Export { cmd } => cmd_export(&client, cmd).await,
+        Commands::Export { cmd } => cmd_export(&client, cmd, &cli.format).await,
         Commands::Import { cmd } => cmd_import(&client, &cli.format, cmd).await,
         Commands::Retention { cmd } => cmd_retention(&client, &cli.format, cmd).await,
-        Commands::Health => cmd_health(&client, &cli.format).await,
+        Commands::Health => cmd_health(&cli.url, &cli.format).await,
     }
 }
 
@@ -330,30 +330,111 @@ async fn cmd_users(
 ///
 /// Parameters: `client` - API client, `cmd` - selected export subcommand.
 /// Returns: success or CLI error.
-async fn cmd_export(client: &TrueIdClient, cmd: ExportCmd) -> Result<(), CliError> {
-    match cmd {
-        ExportCmd::Mappings { format } => {
-            let text = client
-                .get_text(&format!(
-                    "/api/v2/export/mappings?format={}",
-                    urlencoding(&format)
-                ))
-                .await?;
-            print!("{text}");
-            Ok(())
-        }
-        ExportCmd::Events { format, days } => {
-            let from = Utc::now() - Duration::days(days.max(1));
-            let text = client
-                .get_text(&format!(
-                    "/api/v2/export/events?format={}&from={}",
-                    urlencoding(&format),
+async fn cmd_export(
+    client: &TrueIdClient,
+    cmd: ExportCmd,
+    format: &OutputFormat,
+) -> Result<(), CliError> {
+    let csv = matches!(format, OutputFormat::Csv);
+    let kind = if csv { "csv" } else { "json" };
+    let (path, all) = match cmd {
+        ExportCmd::Mappings { all } => (format!("/api/v2/export/mappings?format={kind}"), all),
+        ExportCmd::Events { days, all } => {
+            let from = Duration::try_days(days.max(1))
+                .and_then(|d| Utc::now().checked_sub_signed(d))
+                .ok_or_else(|| CliError::new("Invalid lookback".to_string(), false))?;
+            (
+                format!(
+                    "/api/v2/export/events?format={kind}&from={}",
                     urlencoding(&from.to_rfc3339())
-                ))
-                .await?;
-            print!("{text}");
-            Ok(())
+                ),
+                all,
+            )
         }
+    };
+    stream_export(client, &path, all, csv, std::io::stdout().lock()).await
+}
+
+async fn stream_export(
+    client: &TrueIdClient,
+    path: &str,
+    all: bool,
+    csv: bool,
+    mut output: impl std::io::Write,
+) -> Result<(), CliError> {
+    let broken = || CliError::new("Export interrupted. Discard partial output.".into(), false);
+    let mut url = path.to_string();
+    let mut first = true;
+    loop {
+        let mut response = client.export_response(&url).await?;
+        let cut = response
+            .headers()
+            .get("x-trueid-truncated")
+            .is_some_and(|v| v == "true");
+        let next = response
+            .headers()
+            .get("x-trueid-next")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut header = csv && !first;
+        let mut opening = !csv;
+        let mut last = None;
+        while let Some(block) = response.chunk().await.map_err(|_| broken())? {
+            let mut bytes = block.as_ref();
+            if bytes.is_empty() {
+                continue;
+            }
+            if header {
+                let Some(pos) = bytes.iter().position(|v| *v == b'\n') else {
+                    continue;
+                };
+                bytes = &bytes[pos + 1..];
+                header = false;
+            }
+            if opening {
+                if bytes[0] != b'[' {
+                    return Err(broken());
+                }
+                output
+                    .write_all(if first { b"[" } else { b"," })
+                    .map_err(|_| broken())?;
+                bytes = &bytes[1..];
+                opening = false;
+            }
+            if !csv && !bytes.is_empty() {
+                // Keep one byte across chunk boundaries, suppress inner closing brackets.
+                if let Some(byte) = last.take() {
+                    output.write_all(&[byte]).map_err(|_| broken())?;
+                }
+                last = bytes.last().copied();
+                bytes = &bytes[..bytes.len() - 1];
+            }
+            output.write_all(bytes).map_err(|_| broken())?;
+        }
+        if header || opening || (!csv && last != Some(b']')) {
+            return Err(broken());
+        }
+        if cut && all {
+            let cursor = next.ok_or_else(broken)?;
+            let new_url = format!("{path}&cursor={}", urlencoding(&cursor));
+            if new_url == url {
+                return Err(broken());
+            }
+            url = new_url;
+            first = false;
+            continue;
+        }
+        if !csv {
+            output.write_all(b"]").map_err(|_| broken())?;
+        }
+        output.flush().map_err(|_| broken())?;
+        if cut {
+            return Err(CliError::new(
+                "Partial export (100000 rows). Use --all to export the complete result.".into(),
+                false,
+            ));
+        }
+        return Ok(());
     }
 }
 
@@ -442,31 +523,24 @@ async fn cmd_retention(
     }
 }
 
-/// Runs health command.
-///
-/// Parameters: `client` - API client, `format` - output format.
-/// Returns: success or CLI error.
-async fn cmd_health(client: &TrueIdClient, format: &OutputFormat) -> Result<(), CliError> {
+/// A live web server alone is insufficient to admit a deployment.
+async fn cmd_health(url: &str, format: &OutputFormat) -> Result<(), CliError> {
     let started = std::time::Instant::now();
-    let _ = client.get_text("/health").await?;
+    let ready = trueid_cli::web_ready(url)
+        .await
+        .map_err(|e| CliError::new(format!("readiness probe failed: {e}"), false))?;
     let elapsed_ms = started.elapsed().as_millis();
-    let payload = json!({
-        "web_api": "healthy",
-        "engine": "healthy",
-        "database": "ok",
-        "latency_ms": elapsed_ms
-    });
+    let status = if ready { "ready" } else { "not_ready" };
     match format {
-        OutputFormat::Json => print_json(&payload),
+        OutputFormat::Json => print_json(&json!({"status":status, "latency_ms":elapsed_ms})),
         OutputFormat::Csv => {
-            println!("web_api,engine,database,latency_ms");
-            println!("healthy,healthy,ok,{elapsed_ms}");
+            println!("status,latency_ms");
+            println!("{status},{elapsed_ms}");
         }
-        OutputFormat::Table => {
-            println!("✓ Web API: healthy ({elapsed_ms}ms)");
-            println!("✓ Engine: healthy");
-            println!("✓ Database: ok");
-        }
+        OutputFormat::Table => println!("Service: {status} ({elapsed_ms}ms)"),
+    }
+    if !ready {
+        return Err(CliError::new("service not ready (HTTP 503)".into(), false));
     }
     Ok(())
 }

@@ -18,6 +18,12 @@ Script version: 1.0
 Requires Sycope >= 3.1
 """
 
+from datetime import datetime, timezone
+import hashlib
+import json
+import tempfile
+import ipaddress
+import re
 import logging
 import os
 import sys
@@ -27,10 +33,10 @@ import requests
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from trueid_api import TrueIdApi
+from trueid_api import EventHistoryGap, TrueIdApi
 from sycope.api import SycopeApi
 from sycope.config import load_config
-from sycope.exceptions import SycopeError
+from sycope.exceptions import SycopeError, SycopeApiError
 from sycope.logging import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -43,7 +49,6 @@ CSV_COLUMNS = ["ip", "mac", "user", "hostname", "vendor", "last_seen"]
 
 # State directory for persistent data (must match docker volume mount).
 STATE_DIR = os.path.join(SCRIPT_DIR, "state")
-os.makedirs(STATE_DIR, exist_ok=True)
 
 # Timestamp tracking file for event deduplication (Pattern B).
 LAST_TIMESTAMP_FILE = os.path.join(STATE_DIR, "last_event_timestamp.txt")
@@ -103,25 +108,25 @@ def fetch_trueid_mappings(trueid: TrueIdApi) -> list:
         trueid: Initialized TrueIdApi client.
 
     Returns:
-        List of mapping dicts or empty list on error.
+        Complete snapshot. Exceptions abort replacement.
     """
     try:
-        mappings = trueid.get_active_mappings()
+        mappings = trueid.get_mapping_snapshot()
         logging.info(f"TrueID: Retrieved {len(mappings)} active mappings")
         return mappings
     except Exception as e:
         # Safe exception type only: never log raw exception text, which can
         # carry URLs, userinfo, headers or payload content.
         logging.error(f"TrueID: Failed to fetch mappings ({type(e).__name__})")
-        return []
+        raise
 
 
 def select_lookup_user(mapping: dict) -> str:
     """
     Pick the best user value for Sycope lookup enrichment.
 
-    Prefer the first non-empty interactive identity from current_users.
-    Ignore anonymous and machine-account entries when a better option exists.
+    Use the selected active owner when supplied by TrueID. For older payloads
+    prefer an interactive identity and retain the legacy user fallback.
     """
     raw_users = mapping.get("current_users", [])
     if isinstance(raw_users, list):
@@ -131,6 +136,9 @@ def select_lookup_user(mapping: dict) -> str:
     else:
         candidates = []
 
+    selected = mapping.get("selected_user")
+    if isinstance(selected, str) and selected.strip():
+        return selected.strip()
     fallback_user = mapping.get("user")
     if fallback_user:
         candidates.append(fallback_user)
@@ -161,79 +169,97 @@ def select_lookup_user(mapping: dict) -> str:
     return normalized[0] if normalized else ""
 
 
-def merge_lookup_data(saved_lookup: dict, trueid_mappings: list, cfg: dict) -> tuple:
-    """
-    Merge TrueID data with existing Sycope lookup content.
+def validate_lookup(lookup):
+    file = lookup.get("file") if isinstance(lookup, dict) else None
+    if not isinstance(file, dict) or file.get("columns") != CSV_COLUMNS or not isinstance(file.get("rows"), list):
+        raise SycopeApiError("Invalid CSV lookup schema")
+    # A PUT replaces the entire CSV, including rows omitted from a preview.
+    # Older responses may omit the flag. When present it must be a JSON false.
+    if file.get("hasMoreRows", False) is not False:
+        raise SycopeApiError("Incomplete CSV lookup or invalid hasMoreRows flag")
+    seen = set()
+    for row in file["rows"]:
+        if not isinstance(row, list) or len(row) != len(CSV_COLUMNS) or not all(isinstance(v, str) for v in row):
+            raise SycopeApiError("Invalid CSV row")
+        try:
+            ip = ipaddress.ip_address(row[0])
+        except ValueError:
+            raise SycopeApiError("Invalid lookup address") from None
+        if ip in seen:
+            raise SycopeApiError("Duplicate lookup address")
+        seen.add(ip)
 
-    Follows phpipam_sync.py merge pattern:
-    - Existing entries not in TrueID data are PRESERVED (manual entries safe)
-    - TrueID entries overwrite existing entries with same IP key
-    - New TrueID entries are added
 
-    Parameters:
-        saved_lookup: Current lookup state from Sycope GET.
-        trueid_mappings: Fresh mapping list from TrueID API.
-        cfg: Config dict (reserved for future options).
+def digest(value):
+    return hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 
-    Returns:
-        Tuple of (updated_lookup_dict, summary_counts_dict).
-    """
-    columns = saved_lookup.get("file", {}).get("columns", CSV_COLUMNS)
-    rows = saved_lookup.get("file", {}).get("rows", [])
 
-    logger.debug(f"Merge: existing rows={len(rows)}, new mappings={len(trueid_mappings)}")
+def read_state(path, default):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return default
 
-    # Build index by IP (column 0).
-    existing = {}
-    for row in rows:
-        if row and len(row) > 0:
-            existing[row[0]] = row
 
-    summary = {"added": 0, "modified": 0, "unchanged": 0}
+def save_state(path, value):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=directory, delete=False, encoding="utf-8") as handle:
+        try:
+            json.dump(value, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(handle.name, path)
+            if hasattr(os, "O_DIRECTORY"):
+                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+        finally:
+            if os.path.exists(handle.name):
+                os.unlink(handle.name)
 
+
+def merge_lookup_data(saved_lookup, trueid_mappings, cfg, managed=None):
+    """Only unmodified rows from an acknowledged write are owned."""
+    validate_lookup(saved_lookup)
+    managed = managed if managed is not None else {}
+    existing = {row[0]: row for row in saved_lookup["file"]["rows"]}
+    for ip in list(managed):
+        if ip not in existing or managed[ip] != digest(existing[ip]):
+            del managed[ip]
+
+    summary = {"added": 0, "modified": 0, "unchanged": 0, "deleted": 0, "manual": 0}
+    active = set()
     for m in trueid_mappings:
-        ip = m.get("ip")
-        if not ip:
-            continue
-
-        # Skip IPv6 for now (Sycope Lookup may not handle it).
+        ip = m["ip"]
         if ":" in ip:
             logger.warning("Skipping an IPv6 mapping for Sycope lookup sync")
             continue
-
-        user = select_lookup_user(m)
-
-        # Format last_seen as ISO string or epoch ms.
-        last_seen = m.get("last_seen", "")
-
-        new_row = [
-            str(ip),
-            str(m.get("mac", "") or ""),
-            str(user),
-            "",  # hostname (not stored in TrueID mappings yet)
-            str(m.get("vendor", "") or ""),
-            str(last_seen),
-        ]
-
-        if ip in existing:
-            if existing[ip] != new_row:
-                existing[ip] = new_row
-                summary["modified"] += 1
-            else:
-                summary["unchanged"] += 1
-        else:
-            existing[ip] = new_row
+        active.add(ip)
+        if ip in existing and ip not in managed:
+            summary["manual"] += 1
+            continue
+        row = [ip, str(m.get("mac") or ""), select_lookup_user(m), "",
+               str(m.get("vendor") or ""), str(m.get("last_seen", ""))]
+        if ip not in existing:
             summary["added"] += 1
+        elif existing[ip] != row:
+            summary["modified"] += 1
+        else:
+            summary["unchanged"] += 1
+        managed[ip] = digest(row)
+        existing[ip] = row
 
-    # Rebuild lookup structure.
-    updated = dict(saved_lookup)
-    if "file" not in updated:
-        updated["file"] = {}
-    updated["file"]["columns"] = CSV_COLUMNS
-    updated["file"]["rows"] = list(existing.values())
+    for ip in managed.keys() - active:
+        del existing[ip], managed[ip]
+        summary["deleted"] += 1
 
-    logger.debug(f"Merge result: {summary}, total rows: {len(updated['file']['rows'])}")
-
+    updated = {**saved_lookup, "file": {**saved_lookup["file"], "rows": list(existing.values())}}
+    validate_lookup(updated)
     return updated, summary
 
 
@@ -250,36 +276,33 @@ def sync_lookup(sycope: SycopeApi, trueid_data: list, cfg: dict) -> None:
     """
     lookup_name = cfg["lookup_name"]
 
-    logger.debug(f"Getting existing lookup: {lookup_name}")
+    mode = cfg.get("lookup_write_mode", "disabled")
+    if mode not in ("if_match", "exclusive"):
+        raise SycopeApiError("Lookup write contract has not been confirmed")
     lookup_id, saved_lookup = sycope.get_lookup(lookup_name, lookup_type="csvFile")
-
     if lookup_id == "0":
-        logging.warning(
-            f'Lookup "{lookup_name}" not found in Sycope. '
-            f"Please create it manually in Sycope UI: "
-            f"Configuration → Mapping → Lookups → Add CSV File lookup "
-            f"with columns: {CSV_COLUMNS}"
-        )
+        raise SycopeApiError("Required lookup not found")
+    etag = getattr(sycope, "lookup_etag", None)
+    if etag is not None and not re.fullmatch(r'"[!#-~]*"', etag):
+        raise SycopeApiError("Strong lookup ETag required")
+    if etag is None and mode != "exclusive":
+        raise SycopeApiError("Missing version and no exclusive writer")
+    namespace = [cfg.get(k) for k in ("sycope_host", "api_base", "trueid_host", "trueid_api_base")]
+    path = os.path.join(STATE_DIR, "lookup-" + digest([namespace, lookup_id, lookup_name]) + ".json")
+    previous = read_state(path, {})
+    if not isinstance(previous, dict):
+        raise SycopeApiError("Corrupt ownership file")
+    managed = previous.copy()
+    updated_lookup, summary = merge_lookup_data(saved_lookup, trueid_data, cfg, managed)
+    logging.info("Lookup reconciliation %s", summary)
+    if not any(summary[k] for k in ("added", "modified", "deleted")):
+        if managed != previous:
+            save_state(path, managed)
         return
-
-    logger.debug(f"Lookup ID: {lookup_id}")
-    logger.debug(f"Existing rows: {len(saved_lookup.get('file', {}).get('rows', []))}")
-
-    updated_lookup, summary = merge_lookup_data(saved_lookup, trueid_data, cfg)
-
-    total_changes = summary["added"] + summary["modified"]
-
-    if total_changes == 0:
-        logging.info("No changes detected. Skipping update.")
-        return
-
-    logging.info(
-        f"Changes: added={summary['added']}, "
-        f"modified={summary['modified']}, "
-        f"unchanged={summary['unchanged']}"
-    )
-
-    sycope.edit_lookup(lookup_id, updated_lookup, lookup_type="csvFile")
+    # If interrupted before the acknowledgement is durable, new or edited
+    # rows remain protected as manual on restart. Never adopt an ambiguous row.
+    sycope.edit_lookup(lookup_id, updated_lookup, lookup_type="csvFile", if_match=etag)
+    save_state(path, managed)
     logging.info(
         f'Lookup "{lookup_name}" updated with '
         f"{len(updated_lookup['file']['rows'])} total rows"
@@ -305,18 +328,7 @@ def prepare_runtime_config(sycope: SycopeApi, cfg: dict) -> dict:
         SycopeError: When lookup API access fails.
     """
     runtime_cfg = dict(cfg)
-    lookup_name = runtime_cfg["lookup_name"]
-
-    logger.debug(f"Preflight: checking lookup access for {lookup_name}")
-    lookup_id, _ = sycope.get_lookup(lookup_name, lookup_type="csvFile")
-    if lookup_id == "0":
-        logging.warning(
-            f'Lookup "{lookup_name}" not found in Sycope. '
-            f"Pattern A will stay idle until the lookup is created manually."
-        )
-    else:
-        logging.info(f'Pattern A preflight successful: lookup "{lookup_name}" is accessible')
-
+    # Read the lookup exactly once after fetching the source.
     if not runtime_cfg.get("enable_event_index", False):
         logger.debug("Pattern B disabled in config; skipping custom index preflight")
         return runtime_cfg
@@ -355,210 +367,112 @@ def prepare_runtime_config(sycope: SycopeApi, cfg: dict) -> dict:
     return runtime_cfg
 
 
-def read_last_timestamp() -> int:
-    """
-    Read last processed event timestamp from tracking file.
+def cursor_path(cfg):
+    name = digest([cfg.get(k) for k in ("trueid_host", "trueid_api_base", "sycope_host", "api_base", "index_name")])
+    return os.path.join(STATE_DIR, "events-" + name + ".json")
 
-    Returns:
-        Unix timestamp (seconds) or 0 if no file exists.
-    """
+
+def sync_events(sycope: SycopeApi, trueid: TrueIdApi, cfg: dict) -> int:
+    """Bound each pass at its initial watermark. Retry with stable external IDs."""
     try:
-        with open(LAST_TIMESTAMP_FILE, "r") as f:
-            return int(f.read().strip())
-    except (FileNotFoundError, ValueError):
-        return 0
+        return publish_pages(sycope, trueid, cfg)
+    except Exception as exc:
+        logging.error("Event synchronization stopped (%s)", type(exc).__name__)
+        raise
 
 
-def write_last_timestamp(ts: int) -> None:
-    """
-    Save last processed event timestamp to tracking file.
+def publish_pages(sycope, trueid, cfg):
+    path = cursor_path(cfg)
+    if os.path.exists(LAST_TIMESTAMP_FILE) and not os.path.exists(path):
+        raise EventHistoryGap("Legacy timestamp requires migration")
+    state = read_state(path, {"id": 0, "receipt": ""})
+    cursor, receipt = state["id"], state["receipt"]
+    if type(cursor) is not int or cursor < 0 or not isinstance(receipt, str):
+        raise EventHistoryGap("Invalid cursor")
+    source = digest([cfg.get("trueid_host"), cfg.get("trueid_api_base")])
+    initial, high = cursor, None
+    while high is None or cursor < high:
+        limit = 1000 if high is None else min(1000, high - cursor)
+        page = trueid.get_event_page(cursor, limit)
+        if (not isinstance(page, dict) or type(page.get("high_water")) is not int
+                or page.get("anchor") != receipt or not isinstance(page.get("data"), list)):
+            raise EventHistoryGap("Invalid receipt anchor")
+        if high is None:
+            high = page["high_water"]
+        events = page["data"]
+        if page["high_water"] < high or high < cursor or len(events) != min(high - cursor, limit):
+            raise EventHistoryGap("Incomplete history")
+        if not events:
+            break
+        rows = []
+        for event in events:
+            cursor += 1
+            if (not isinstance(event, dict) or type(event.get("id")) is not int or event["id"] != cursor
+                    or not isinstance(event.get("receipt"), str) or not re.fullmatch("[a-f0-9]{64}", event["receipt"])):
+                raise EventHistoryGap("Non-contiguous or invalid receipt")
+            receipt = event["receipt"]
+            timestamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+            if timestamp.tzinfo is None:
+                raise ValueError("Missing timezone")
+            ip = ipaddress.ip_address(event["ip"])
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            rows.append([int(timestamp.timestamp() * 1000), event["source"], str(ip), "", event["user"],
+                         "", "", event["raw_data"], f"{source}:{cursor}:{receipt}"])
+        columns = ["timestamp", "event_type", "ip", "mac", "user", "hostname", "vendor", "details", "event_id"]
+        result = sycope.inject_data(index_name=cfg.get("index_name", "trueid_events"),
+                                    columns=columns, rows=rows, sort_timestamp=False)
+        if not isinstance(result, dict) or result.get("status") != 200:
+            raise SycopeApiError("Missing event batch acknowledgement")
+        save_state(path, {"id": cursor, "receipt": receipt})
+    return cursor - initial
 
-    Parameters:
-        ts: Unix timestamp (seconds) to persist.
-    """
-    with open(LAST_TIMESTAMP_FILE, "w") as f:
-        f.write(str(ts))
 
-
-def sync_events(sycope: SycopeApi, trueid: TrueIdApi, cfg: dict) -> None:
-    """
-    Pattern B: Inject TrueID auth events into Sycope Custom Index.
-
-    Flow: Fetch events since last run → POST /index/inject (append-only).
-
-    Parameters:
-        sycope: Authenticated SycopeApi instance.
-        trueid: TrueIdApi client.
-        cfg: Config dict with index_name key.
-    """
-    index_name = cfg.get("index_name", "trueid_events")
-
-    last_ts = read_last_timestamp()
-    logger.debug("Fetching events since the last timestamp")
-
+def run_once():
+    """Publish the outcome even if connection setup failed before the first read."""
+    report = {"configuration": "integrations/sycope/config.json", "status": "error",
+              "active_mappings": None, "events": None}
+    path = os.path.join(STATE_DIR, "last-run.json")
+    delay = 300
     try:
-        events = trueid.get_events_since(last_ts)
-    except Exception as e:
-        logging.error("Failed to fetch TrueID events (%s)", type(e).__name__)
-        return
-
-    if not events:
-        logging.info("No new events to inject")
-        return
-
-    # Build rows for injection (array of arrays).
-    columns = ["timestamp", "event_type", "ip", "mac", "user", "hostname", "vendor", "details"]
-    rows = []
-    max_ts = last_ts
-
-    def _clean_ip(raw) -> str:
-        """Sanitize IP for Sycope IP-type field."""
-        if raw is None:
-            return ""
-        ip_str = str(raw).strip()
-        if not ip_str or ip_str in ("-", "::1") or ip_str.startswith("-:"):
-            return ""
-        if ip_str.startswith("::ffff:"):
-            ip_str = ip_str[7:]  # strip IPv4-mapped prefix
-        return ip_str
-
-    for event in events:
-        ts_raw = event.get("timestamp", "")
-
-        # The TrueID API returns ISO 8601 timestamps; convert to epoch ms.
+        cfg = load_config(CONFIG_FILE, required_fields=[
+            "trueid_host", "sycope_host", "sycope_login", "sycope_pass", "lookup_name"])
+        delay = max(30, int(cfg.get("sync_interval_seconds", 300)))
+        setup_logging("trueid_sync.log", log_level=cfg.get("log_level", "info"))
+        trueid = build_trueid_conn(cfg)
         try:
-            from datetime import datetime
-
-            if isinstance(ts_raw, str):
-                # Truncate nanoseconds to microseconds (fromisoformat max 6 digits).
-                s = ts_raw.replace("Z", "+00:00")
-                if "." in s:
-                    head, rest = s.split(".", 1)
-                    # rest = "123456789+00:00" — split off timezone
-                    frac = ""
-                    tz = ""
-                    for i, ch in enumerate(rest):
-                        if ch in ("+", "-"):
-                            frac = rest[:i]
-                            tz = rest[i:]
-                            break
-                    else:
-                        frac = rest
-                    frac = frac[:6]  # keep only microseconds
-                    s = f"{head}.{frac}{tz}"
-                dt = datetime.fromisoformat(s)
-                ts_ms = int(dt.timestamp() * 1000)
-                ts_epoch = int(dt.timestamp())
-            elif isinstance(ts_raw, (int, float)):
-                ts_epoch = int(ts_raw)
-                ts_ms = int(ts_raw * 1000) if ts_raw < 1e12 else int(ts_raw)
-            else:
-                ts_ms = 0
-                ts_epoch = 0
-        except (ValueError, TypeError):
-            # Timestamps come from the event payload; neither the value nor
-            # the parser message is logged.
-            logger.debug("Failed to parse an event timestamp; defaulted to epoch")
-            ts_ms = 0
-            ts_epoch = 0
-
-        row = [
-            ts_ms,
-            str(event.get("source", "")),
-            _clean_ip(event.get("ip")),
-            "",  # mac (not in events table)
-            str(event.get("user", "")),
-            "",  # hostname
-            "",  # vendor
-            str(event.get("raw_data", "")),
-        ]
-        rows.append(row)
-
-        if ts_epoch > max_ts:
-            max_ts = ts_epoch
-
-    unique_ips = set(row[2] for row in rows)
-    empty_count = sum(1 for row in rows if not row[2])
-    logger.debug(f"Batch IP summary: {len(unique_ips)} unique, {empty_count} empty/filtered")
-
-    logging.info(f"Injecting {len(rows)} events into index '{index_name}'")
-
-    try:
-        sycope.inject_data(
-            index_name=index_name,
-            columns=columns,
-            rows=rows,
-            sort_timestamp=True,
-        )
-        logging.info(f"Successfully injected {len(rows)} events")
-        write_last_timestamp(max_ts)
-    except SycopeError as e:
-        logging.error("Failed to inject events (%s)", type(e).__name__)
+            mappings = fetch_trueid_mappings(trueid)
+            report["active_mappings"] = len(mappings)
+            sycope, session = setup_sycope_connection(cfg)
+            try:
+                runtime = prepare_runtime_config(sycope, cfg)
+                sync_lookup(sycope, mappings, runtime)
+                if runtime.get("enable_event_index"):
+                    report["events"] = sync_events(sycope, trueid, runtime)
+                elif cfg.get("enable_event_index"):
+                    raise SycopeApiError("Configured event index unavailable")
+            finally:
+                try:
+                    sycope.log_out()
+                finally:
+                    session.close()
+        finally:
+            trueid.session.close()
+        report["status"] = "ok" if mappings or report["events"] else "empty"
+    except Exception as exc:
+        report["reason"] = type(exc).__name__
+        logging.error("Synchronization failed (%s)", report["reason"])
+    report["finished_utc"] = datetime.now(timezone.utc).isoformat()
+    save_state(path, report)
+    return int(report["status"] == "error"), delay
 
 
-def main() -> None:
-    """Main synchronization function — runs once per invocation."""
-    # Load configuration.
-    try:
-        cfg = load_config(
-            CONFIG_FILE,
-            required_fields=[
-                "trueid_host",
-                "sycope_host",
-                "sycope_login",
-                "sycope_pass",
-                "lookup_name",
-            ],
-        )
-    except Exception as e:
-        setup_logging("trueid_sync.log")
-        logging.error(f"Failed to load config: {e}")
-        sys.exit(1)
-
-    # Setup environment.
-    setup_logging("trueid_sync.log", log_level=cfg.get("log_level", "info"))
-
-    logger.debug("=" * 60)
-    logger.debug("TrueID Sync script starting")
-    logger.debug("=" * 60)
-
-    logging.info("Starting TrueID → Sycope synchronization...")
-
-    # Connect to TrueID.
-    trueid = build_trueid_conn(cfg)
-
-    # Connect to Sycope.
-    sycope, sycope_session = setup_sycope_connection(cfg)
-
-    try:
-        runtime_cfg = prepare_runtime_config(sycope, cfg)
-
-        # === Pattern A: Lookup Enrichment ===
-        trueid_data = fetch_trueid_mappings(trueid)
-
-        if trueid_data:
-            sync_lookup(sycope, trueid_data, runtime_cfg)
-        else:
-            logging.warning("No TrueID data available. Skipping lookup sync.")
-
-        # === Pattern B: Event History (optional) ===
-        if runtime_cfg.get("enable_event_index", False):
-            sync_events(sycope, trueid, runtime_cfg)
-
-    except SycopeError as e:
-        logging.error(f"Sycope API error: {e}")
-        sys.exit(1)
-    finally:
-        logger.debug("Logging out from Sycope...")
-        sycope.log_out()
-
-    logger.debug("Script complete")
-
-    # Sleep before exit so Docker restart: always doesn't create a tight loop.
-    sleep_secs = runtime_cfg.get("sync_interval_seconds", 300)
-    logging.info(f"Sleeping {sleep_secs}s before next run...")
-    time.sleep(sleep_secs)
+def main():
+    code, delay = run_once()
+    if "--scheduled" in sys.argv[1:]:
+        time.sleep(delay)
+    return code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

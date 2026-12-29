@@ -20,11 +20,13 @@ cd "$ROOT_DIR"
 PASS=0
 FAIL=0
 WARN=0
-REPORT_DIR="${ROOT_DIR}/security-reports"
-VENV_DIR="${ROOT_DIR}/.venv-security"
+PYTHON_BIN=python3
+KEEP_STACK=false
+source "$ROOT_DIR/scripts/compose-validation.sh"
+validation_init security security-reports
+VENV_DIR="$VALIDATION_TMP/venv"
+export HYPOTHESIS_STORAGE_DIRECTORY="$VALIDATION_TMP/hypothesis"
 SCHEMATHESIS_BIN=""
-rm -rf "$REPORT_DIR" "${ROOT_DIR}/.hypothesis"
-mkdir -p "$REPORT_DIR"
 
 green() { printf "\033[32m✓ %s\033[0m\n" "$1"; PASS=$((PASS + 1)); }
 red() { printf "\033[31m✗ %s\033[0m\n" "$1"; FAIL=$((FAIL + 1)); }
@@ -49,11 +51,6 @@ run_and_check() {
     fi
 }
 
-cleanup() {
-    docker compose down -v >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-
 gen_hex_secret() {
     openssl rand -hex 32
 }
@@ -69,7 +66,7 @@ PY
 run_schemathesis_targeted() {
     local output_path="$1"
     "$SCHEMATHESIS_BIN" run docs/openapi.yaml \
-      --url http://127.0.0.1:3000 \
+      --url "$BASE_URL" \
       -H "X-API-Key: ${schemathesis_api_key}" \
       --phases examples,coverage,fuzzing \
       --checks not_a_server_error,status_code_conformance \
@@ -112,14 +109,12 @@ run_and_check "gitleaks secret scan" \
   "${GITLEAKS_ARGS[@]}" \
   --source /repo \
   --report-format sarif \
-  --report-path /repo/security-reports/gitleaks.sarif \
+  --report-path "/repo/security-reports/$PROJECT/gitleaks.sarif" \
   --redact \
   --exit-code 1
-run_and_check "cargo fmt check" cargo fmt --all -- --check
+run_and_check "Rust workspace lint" make lint
 run_and_check "ZAP report policy tests" python3 -m unittest scripts/test_check_zap_report.py
 run_and_check "CSP asset policy" python3 scripts/check-csp-assets.py
-run_and_check "cargo clippy (security-focused lints)" \
-  cargo clippy --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious -D clippy::perf
 run_and_check "cargo audit" cargo audit
 run_and_check "cargo deny advisories" cargo deny check advisories
 
@@ -132,24 +127,10 @@ export RADIUS_SECRET="${RADIUS_SECRET:-$(gen_hex_secret)}"
 export TRUEID_ADMIN_USER="${TRUEID_ADMIN_USER:-admin}"
 export TRUEID_ADMIN_PASS="${TRUEID_ADMIN_PASS:-$(gen_password)}"
 export METRICS_TOKEN="${METRICS_TOKEN:-$(gen_hex_secret)}"
-docker compose down -v >/dev/null 2>&1 || true
-docker compose up -d --build
+validation_up --build
 
-ready=0
-for _ in $(seq 1 20); do
-    if docker compose ps | grep -q "engine.*healthy" && docker compose ps | grep -q "web.*healthy"; then
-        ready=1
-        break
-    fi
-    sleep 3
-done
-if [ "$ready" -eq 1 ]; then
-    green "engine healthy"
-    green "web healthy"
-else
-    red "services did not become healthy in time"
-    docker compose ps || true
-fi
+"$PYTHON_BIN" -I scripts/check_readiness.py "$BASE_URL"
+green "engine and web ready"
 
 info "Container scan (Trivy)"
 
@@ -174,54 +155,53 @@ run_and_check "trivy engine image (HIGH/CRITICAL)" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "${ROOT_DIR}/.trivyignore:/work/.trivyignore:ro" \
   aquasec/trivy:0.57.1 image \
-  --severity HIGH,CRITICAL --ignorefile /work/.trivyignore --exit-code 1 trueidv2-engine:latest
+  --severity HIGH,CRITICAL --ignorefile /work/.trivyignore --exit-code 1 "${PROJECT}-engine:latest"
 run_and_check "trivy web image (HIGH/CRITICAL)" \
   docker run --rm \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "${ROOT_DIR}/.trivyignore:/work/.trivyignore:ro" \
   aquasec/trivy:0.57.1 image \
-  --severity HIGH,CRITICAL --ignorefile /work/.trivyignore --exit-code 1 trueidv2-web:latest
+  --severity HIGH,CRITICAL --ignorefile /work/.trivyignore --exit-code 1 "${PROJECT}-web:latest"
 
 info "DAST + service checks"
-if curl -sS --max-time 1 http://127.0.0.1:8080/health >/dev/null 2>&1; then
-    red "engine admin port 8080 must not be published"
-else
-    green "engine admin port 8080 is not publicly published"
-fi
-
-if docker compose port engine 8080 >/dev/null 2>&1; then
+if validation_compose port engine 8080 >/dev/null 2>&1; then
     red "engine admin port 8080 is published by Docker Compose"
 else
     green "engine admin port 8080 is not published by Docker Compose"
 fi
 
-web_cid="$(docker compose ps -q web)"
-if [ -n "${web_cid}" ] && docker inspect "${web_cid}" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'TRUEID_DEV_MODE=false'; then
+web_cid="$(validation_compose ps -q web)"
+[ -n "$web_cid" ] || exit 1
+if docker inspect "${web_cid}" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'TRUEID_DEV_MODE=false'; then
     green "TRUEID_DEV_MODE is false in web container"
 else
     red "TRUEID_DEV_MODE is not false in web container"
 fi
 
+check_http_status() {
+    [ "$(curl -s -o /dev/null -w "%{http_code}" "$2")" = "$1" ]
+}
+
 run_and_check "unauthenticated /api/v1/mappings returns 401" \
-  bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/api/v1/mappings)" = "401" ]'
+  check_http_status 401 "$BASE_URL/api/v1/mappings"
 run_and_check "unauthenticated /api/v1/users returns 401" \
-  bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/api/v1/users)" = "401" ]'
+  check_http_status 401 "$BASE_URL/api/v1/users"
 run_and_check "unauthenticated /metrics returns 401" \
-  bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/metrics)" = "401" ]'
+  check_http_status 401 "$BASE_URL/metrics"
 run_and_check "metrics token returns 200" \
-  bash -c '[ "$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:3000/metrics?token='"${METRICS_TOKEN}"'")" = "200" ]'
+  check_http_status 200 "$BASE_URL/metrics?token=$METRICS_TOKEN"
 run_and_check "repo-e2e-validate.sh" \
   env TRUEID_VALIDATE_ADMIN_USER="${TRUEID_ADMIN_USER}" \
       TRUEID_VALIDATE_ADMIN_PASS="${TRUEID_ADMIN_PASS}" \
       TRUEID_VALIDATE_PYTHON_BIN=python3 \
-      ./scripts/repo-e2e-validate.sh http://127.0.0.1:3000
+      ./scripts/repo-e2e-validate.sh "$BASE_URL"
 
 rate_limit_seen=0
 login_attack_ip="198.51.100.240"
 login_attack_user="rate-limit-probe"
 for _ in $(seq 1 15); do
     code="$(curl -s -o /dev/null -w "%{http_code}" \
-      -X POST http://localhost:3000/api/auth/login \
+      -X POST "${BASE_URL}/api/auth/login" \
       -H "Content-Type: application/json" \
       -H "X-Forwarded-For: ${login_attack_ip}" \
       -d "{\"username\":\"${login_attack_user}\",\"password\":\"wrong-password\"}")"
@@ -236,17 +216,17 @@ else
     red "login brute-force protection did not produce HTTP 429"
 fi
 
-cp "${ROOT_DIR}/zap-baseline.conf" "${REPORT_DIR}/zap-baseline.conf"
-chmod 0777 "${REPORT_DIR}"
+mkdir -m 0777 "$REPORT_DIR/zap"
+cp "${ROOT_DIR}/zap-baseline.conf" "${REPORT_DIR}/zap/zap-baseline.conf"
 run_and_check "ZAP baseline scan" \
-  docker run --rm --network host -v "${REPORT_DIR}:/zap/wrk/:rw" ghcr.io/zaproxy/zaproxy:stable \
+  docker run --rm --network "container:$web_cid" -v "${REPORT_DIR}/zap:/zap/wrk/:rw" ghcr.io/zaproxy/zaproxy:stable \
   zap-baseline.py -c zap-baseline.conf -t http://127.0.0.1:3000 \
   -r zap-report.html -J zap-report.json -m 5
+chmod 0700 "$REPORT_DIR/zap"
 run_and_check "ZAP raw report policy" \
-  python3 "${ROOT_DIR}/scripts/check-zap-report.py" "${REPORT_DIR}/zap-report.json"
+  python3 "${ROOT_DIR}/scripts/check-zap-report.py" "${REPORT_DIR}/zap/zap-report.json"
 
-rm -f "${REPORT_DIR}/nuclei-report.jsonl"
-if docker run --rm --network host -v "${REPORT_DIR}:/reports:rw" projectdiscovery/nuclei:latest \
+if docker run --rm --network "container:$web_cid" -v "${REPORT_DIR}:/reports:rw" projectdiscovery/nuclei:latest \
   -u http://127.0.0.1:3000 \
   -severity high,critical \
   -jsonl \
@@ -262,50 +242,49 @@ else
 fi
 
 run_and_check "open ports probe (3000)" \
-  docker run --rm --network host instrumentisto/nmap:latest \
+  docker run --rm --network "container:$web_cid" instrumentisto/nmap:latest \
   -sV -sC -p 3000 127.0.0.1
 
-curl -sSI http://localhost:3000 > "${REPORT_DIR}/headers.txt"
-green "saved HTTP headers report to security-reports/headers.txt"
+curl -sSI "$BASE_URL" > "${REPORT_DIR}/headers.txt"
+green "saved HTTP headers report to $REPORT_DIR/headers.txt"
 
 info "Create admin API key for Schemathesis"
-rm -f /tmp/trueid-cookies.txt /tmp/trueid-login.json /tmp/trueid-api-key.json
 schemathesis_login_ip="198.51.100.241"
 login_status="$(curl -sS \
-  -c /tmp/trueid-cookies.txt \
-  -X POST http://127.0.0.1:3000/api/auth/login \
+  -c "$VALIDATION_TMP/cookies.txt" \
+  -X POST "${BASE_URL}/api/auth/login" \
   -H "Content-Type: application/json" \
   -H "X-Forwarded-For: ${schemathesis_login_ip}" \
   -d "{\"username\":\"${TRUEID_ADMIN_USER}\",\"password\":\"${TRUEID_ADMIN_PASS}\"}" \
-  -o /tmp/trueid-login.json \
+  -o "$VALIDATION_TMP/login.json" \
   -w "%{http_code}")"
 if [ "${login_status}" != "200" ]; then
   red "Schemathesis login failed with HTTP ${login_status}"
-  cat /tmp/trueid-login.json || true
+  cat "$VALIDATION_TMP/login.json" || true
   exit 1
 fi
 
-csrf_token="$(awk '$6 == "trueid_csrf_token" { print $7 }' /tmp/trueid-cookies.txt | tail -n 1)"
+csrf_token="$(awk '$6 == "trueid_csrf_token" { print $7 }' "$VALIDATION_TMP/cookies.txt" | tail -n 1)"
 if [ -z "${csrf_token}" ]; then
   red "Schemathesis CSRF token was not issued"
   exit 1
 fi
 
 api_key_status="$(curl -sS \
-  -b /tmp/trueid-cookies.txt \
-  -X POST http://127.0.0.1:3000/api/v1/api-keys \
+  -b "$VALIDATION_TMP/cookies.txt" \
+  -X POST "${BASE_URL}/api/v1/api-keys" \
   -H "Content-Type: application/json" \
   -H "X-CSRF-Token: ${csrf_token}" \
-  -o /tmp/trueid-api-key.json \
+  -o "$VALIDATION_TMP/api-key.json" \
   -w "%{http_code}" \
   -d '{"description":"schemathesis-local","role":"Admin","rate_limit_rpm":5000,"rate_limit_burst":1000}')"
 if [ "${api_key_status}" != "201" ]; then
   red "Schemathesis API key creation failed with HTTP ${api_key_status}"
-  cat /tmp/trueid-api-key.json || true
+  cat "$VALIDATION_TMP/api-key.json" || true
   exit 1
 fi
 
-schemathesis_api_key="$("${VENV_DIR}/bin/python" -c 'import json; print(json.load(open("/tmp/trueid-api-key.json"))["key"])')"
+schemathesis_api_key="$("${VENV_DIR}/bin/python" -c 'import json,sys; print(json.load(sys.stdin)["key"])' < "$VALIDATION_TMP/api-key.json")"
 [ -n "${schemathesis_api_key}" ]
 green "Schemathesis API key created"
 

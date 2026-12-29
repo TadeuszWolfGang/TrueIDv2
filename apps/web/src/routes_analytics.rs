@@ -243,7 +243,7 @@ async fn build_compliance(pool: &sqlx::SqlitePool) -> Result<ComplianceResponse>
     let mappings_inactive = mappings_total.saturating_sub(mappings_active);
     let stale_24h: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mappings
-         WHERE is_active = 1 AND last_seen < datetime('now', '-24 hours')",
+         WHERE is_active = 1 AND last_seen_utc < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')",
     )
     .fetch_one(pool)
     .await?;
@@ -324,7 +324,7 @@ async fn build_compliance(pool: &sqlx::SqlitePool) -> Result<ComplianceResponse>
             .await?;
     let siem_events_24h: i64 = if siem_targets_enabled > 0 {
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM events WHERE timestamp >= datetime('now', '-24 hours')",
+            "SELECT COUNT(*) FROM events WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')",
         )
         .fetch_one(pool)
         .await?
@@ -357,12 +357,12 @@ async fn build_compliance(pool: &sqlx::SqlitePool) -> Result<ComplianceResponse>
             .fetch_one(pool)
             .await?;
     let fired_24h: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM alert_history WHERE fired_at >= datetime('now', '-24 hours')",
+        "SELECT COUNT(*) FROM alert_history WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')",
     )
     .fetch_one(pool)
     .await?;
     let fired_7d: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM alert_history WHERE fired_at >= datetime('now', '-7 days')",
+        "SELECT COUNT(*) FROM alert_history WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')",
     )
     .fetch_one(pool)
     .await?;
@@ -371,7 +371,7 @@ async fn build_compliance(pool: &sqlx::SqlitePool) -> Result<ComplianceResponse>
             SUM(CASE WHEN webhook_status = 'sent' THEN 1 ELSE 0 END) AS sent_count,
             SUM(CASE WHEN webhook_status = 'failed' THEN 1 ELSE 0 END) AS failed_count
          FROM alert_history
-         WHERE fired_at >= datetime('now', '-7 days')",
+         WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')",
     )
     .fetch_one(pool)
     .await?;
@@ -439,27 +439,27 @@ async fn generate_report_now(db_ref: &trueid_common::db::Db) -> Result<(i64, Str
     let period_end = now.to_rfc3339();
 
     let events_total: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE timestamp >= ? AND timestamp < ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND timestamp_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)")
             .bind(start)
             .bind(now)
             .fetch_one(db_ref.pool())
             .await?;
     let new_mappings: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM mappings WHERE last_seen >= ? AND last_seen < ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM mappings WHERE last_seen_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND last_seen_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)")
             .bind(start)
             .bind(now)
             .fetch_one(db_ref.pool())
             .await?;
     let expired_mappings: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mappings
-         WHERE is_active = 0 AND last_seen >= ? AND last_seen < ?",
+         WHERE is_active = 0 AND last_seen_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND last_seen_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)",
     )
     .bind(start)
     .bind(now)
     .fetch_one(db_ref.pool())
     .await?;
     let conflicts_detected: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM conflicts WHERE detected_at >= ? AND detected_at < ?",
+        "SELECT COUNT(*) FROM conflicts WHERE detected_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND detected_at_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)",
     )
     .bind(start)
     .bind(now)
@@ -473,7 +473,7 @@ async fn generate_report_now(db_ref: &trueid_common::db::Db) -> Result<(i64, Str
     .fetch_one(db_ref.pool())
     .await?;
     let alerts_fired: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM alert_history WHERE fired_at >= ? AND fired_at < ?",
+        "SELECT COUNT(*) FROM alert_history WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND fired_at_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)",
     )
     .bind(start)
     .bind(now)
@@ -619,17 +619,17 @@ pub(crate) async fn top_n(
             let sql = match metric.as_str() {
                 "events" => {
                     "SELECT COALESCE(NULLIF(source, ''), 'unknown') AS label, COUNT(*) AS c
-                     FROM events WHERE timestamp >= datetime('now', ? || ' days')
+                     FROM events WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
                      GROUP BY label ORDER BY c DESC LIMIT ?"
                 }
                 "conflicts" => {
                     "SELECT COALESCE(NULLIF(source, ''), 'unknown') AS label, COUNT(*) AS c
-                     FROM conflicts WHERE detected_at >= datetime('now', ? || ' days')
+                     FROM conflicts WHERE detected_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
                      GROUP BY label ORDER BY c DESC LIMIT ?"
                 }
                 _ => {
                     "SELECT COALESCE(NULLIF(source, ''), 'unknown') AS label, COUNT(*) AS c
-                     FROM alert_history WHERE fired_at >= datetime('now', ? || ' days')
+                     FROM alert_history WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')
                      GROUP BY label ORDER BY c DESC LIMIT ?"
                 }
             };

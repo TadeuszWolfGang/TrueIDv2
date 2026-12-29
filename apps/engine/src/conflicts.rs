@@ -2,13 +2,13 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection};
 use trueid_common::model::IdentityEvent;
 
 /// Conflict row representation used by the engine logger and APIs.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConflictRecord {
     pub id: i64,
     pub conflict_type: String,
@@ -37,200 +37,207 @@ struct NewConflict {
     details: Option<String>,
 }
 
-/// Detects and stores conflicts for a single incoming event.
-///
-/// Parameters: `pool` - SQLite connection pool, `event` - incoming identity event.
-/// Returns: vector of inserted conflict records for logging/observability.
-pub async fn detect_conflicts(
-    pool: &SqlitePool,
-    event: &IdentityEvent,
-) -> Result<Vec<ConflictRecord>> {
-    let mut detected = Vec::new();
-    let event_ip = event.ip.to_string();
-    let event_source = format!("{:?}", event.source);
-
-    let current = sqlx::query("SELECT user, mac FROM mappings WHERE ip = ?")
-        .bind(&event_ip)
-        .fetch_optional(pool)
-        .await?;
-
-    if let Some(row) = current {
-        let existing_user: String = row.try_get("user").unwrap_or_default();
-        let existing_mac: Option<String> = row.try_get("mac").ok();
-        if !existing_user.is_empty() && existing_user != event.user {
-            let details = json!({
-                "ip": event_ip,
-                "old_user": existing_user,
-                "new_user": event.user,
-                "source": event_source,
-            })
-            .to_string();
-            if let Some(record) = insert_conflict_if_not_recent(
-                pool,
-                NewConflict {
-                    conflict_type: "ip_user_change".to_string(),
-                    severity: "warning".to_string(),
-                    ip: Some(event_ip.clone()),
-                    mac: event.mac.clone().or(existing_mac),
-                    user_old: Some(existing_user),
-                    user_new: Some(event.user.clone()),
-                    source: event_source.clone(),
-                    details: Some(details),
-                },
-            )
-            .await?
-            {
-                detected.push(record);
-            }
-        }
-    }
-
-    if let Some(event_mac) = event.mac.clone() {
-        let rows = sqlx::query("SELECT ip FROM mappings WHERE mac = ? AND ip != ?")
-            .bind(&event_mac)
-            .bind(&event_ip)
-            .fetch_all(pool)
-            .await?;
-
-        if !rows.is_empty() {
-            let mut other_ips = Vec::with_capacity(rows.len());
-            for row in rows {
-                let other_ip: String = row.try_get("ip").unwrap_or_default();
-                if !other_ip.is_empty() {
-                    other_ips.push(other_ip);
-                }
-            }
-
-            if !other_ips.is_empty() {
-                let info_details = json!({
-                    "old_ip": other_ips[0],
-                    "new_ip": event_ip,
-                    "mac": event_mac,
-                    "source": event_source,
-                })
-                .to_string();
-                if let Some(record) = insert_conflict_if_not_recent(
-                    pool,
-                    NewConflict {
-                        conflict_type: "mac_ip_conflict".to_string(),
-                        severity: "info".to_string(),
-                        ip: Some(event_ip.clone()),
-                        mac: Some(event_mac.clone()),
-                        user_old: None,
-                        user_new: Some(event.user.clone()),
-                        source: event_source.clone(),
-                        details: Some(info_details),
-                    },
-                )
-                .await?
-                {
-                    detected.push(record);
-                }
-
-                let critical_details = json!({
-                    "mac": event_mac,
-                    "new_ip": event_ip,
-                    "other_ips": other_ips,
-                    "source": event_source,
-                })
-                .to_string();
-                if let Some(record) = insert_conflict_if_not_recent(
-                    pool,
-                    NewConflict {
-                        conflict_type: "duplicate_mac".to_string(),
-                        severity: "critical".to_string(),
-                        ip: Some(event_ip.clone()),
-                        mac: Some(event_mac),
-                        user_old: None,
-                        user_new: Some(event.user.clone()),
-                        source: event_source,
-                        details: Some(critical_details),
-                    },
-                )
-                .await?
-                {
-                    detected.push(record);
-                }
-            }
-        }
-    }
-
-    Ok(detected)
+/// Facts read before the write, under the same SQLite writer lock.
+pub struct PriorState {
+    pub owner: Option<String>,
+    mac: Option<String>,
+    other_ips: Vec<String>,
+    other_active_mac: bool,
+    pub new_subnet: bool,
 }
 
-/// Inserts a conflict row unless an equivalent unresolved conflict exists recently.
-///
-/// Parameters: all conflict fields matching table columns.
-/// Returns: inserted conflict record or `None` if deduplicated.
-async fn insert_conflict_if_not_recent(
-    pool: &SqlitePool,
-    new_conflict: NewConflict,
-) -> Result<Option<ConflictRecord>> {
-    let recent = sqlx::query(
-        "SELECT id FROM conflicts
-         WHERE conflict_type = ?
-           AND COALESCE(ip, '') = COALESCE(?, '')
-           AND COALESCE(mac, '') = COALESCE(?, '')
-           AND COALESCE(user_old, '') = COALESCE(?, '')
-           AND COALESCE(user_new, '') = COALESCE(?, '')
-           AND resolved_at IS NULL
-           AND detected_at > datetime('now', '-5 minutes')
-         LIMIT 1",
-    )
-    .bind(&new_conflict.conflict_type)
-    .bind(new_conflict.ip.clone())
-    .bind(new_conflict.mac.clone())
-    .bind(new_conflict.user_old.clone())
-    .bind(new_conflict.user_new.clone())
-    .fetch_optional(pool)
-    .await?;
-
-    if recent.is_some() {
-        return Ok(None);
+impl PriorState {
+    pub async fn read(
+        conn: &mut SqliteConnection,
+        event: &IdentityEvent,
+        now: DateTime<Utc>,
+        check_subnet: bool,
+    ) -> Result<Self> {
+        let ip = event.ip.to_string();
+        let cutoff = trueid_common::db::session_cutoff(conn, now).await?;
+        let mapping: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT user,mac FROM mappings WHERE ip=? AND is_active=1 AND last_seen_utc > ?",
+        )
+        .bind(&ip)
+        .bind(&cutoff)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let (owner, mac) = mapping
+            .map(|(user, mac)| (Some(user), mac))
+            .unwrap_or_default();
+        // Duplicate MACs include inactive addresses. Only current addresses
+        // count when deciding whether a MAC is new to the active inventory.
+        let others: Vec<(String, bool)> = if let Some(address) = &event.mac {
+            sqlx::query_as(
+                "SELECT ip,(is_active=1 AND last_seen_utc > ?3) FROM mappings WHERE mac=?1 AND ip<>?2 ORDER BY ip",
+            )
+            .bind(address)
+            .bind(ip)
+            .bind(cutoff)
+            .fetch_all(&mut *conn)
+            .await?
+        } else {
+            Vec::new()
+        };
+        let new_subnet = if check_subnet {
+            let prefix = match event.ip {
+                std::net::IpAddr::V4(v4) => {
+                    let [a, b, c, _] = v4.octets();
+                    format!("{a}.{b}.{c}.%")
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let seg = v6.segments();
+                    format!("{:x}:{:x}:{:x}:{:x}:%", seg[0], seg[1], seg[2], seg[3])
+                }
+            };
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM mappings WHERE ip LIKE ?)")
+                .bind(prefix)
+                .fetch_one(conn)
+                .await?
+        } else {
+            false
+        };
+        Ok(Self {
+            owner,
+            mac,
+            other_active_mac: others.iter().any(|(_, active)| *active),
+            other_ips: others.into_iter().map(|(ip, _)| ip).collect(),
+            new_subnet,
+        })
     }
 
-    let now = Utc::now();
-    let insert_result = sqlx::query(
-        "INSERT INTO conflicts (
-            conflict_type, severity, ip, mac, user_old, user_new, source, details, detected_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&new_conflict.conflict_type)
-    .bind(&new_conflict.severity)
-    .bind(new_conflict.ip.clone())
-    .bind(new_conflict.mac.clone())
-    .bind(new_conflict.user_old.clone())
-    .bind(new_conflict.user_new.clone())
-    .bind(new_conflict.source.clone())
-    .bind(new_conflict.details.clone())
-    .bind(now)
-    .execute(pool)
-    .await?;
+    pub fn new_mac(&self, event: &IdentityEvent) -> bool {
+        event.mac.is_some() && self.mac != event.mac && !self.other_active_mac
+    }
 
-    let inserted_id = insert_result.last_insert_rowid();
+    pub async fn record(
+        &self,
+        conn: &mut SqliteConnection,
+        event: &IdentityEvent,
+        event_id: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ConflictRecord>> {
+        let ip = event.ip.to_string();
+        let source = format!("{:?}", event.source);
+        let mut candidates = Vec::new();
+        if let Some(old) = self
+            .owner
+            .as_ref()
+            .filter(|old| !old.is_empty() && **old != event.user)
+        {
+            candidates.push(NewConflict {
+                conflict_type: "ip_user_change".into(),
+                severity: "warning".into(),
+                ip: Some(ip.clone()),
+                mac: event.mac.clone().or_else(|| self.mac.clone()),
+                user_old: Some(old.clone()),
+                user_new: Some(event.user.clone()),
+                source: source.clone(),
+                details: Some(
+                    json!({"ip":ip,"old_user":old,"new_user":event.user,"source":source})
+                        .to_string(),
+                ),
+            });
+        }
+        if let Some(other) = self.other_ips.first() {
+            for (kind, severity, details) in [
+                (
+                    "mac_ip_conflict",
+                    "info",
+                    json!({"old_ip":other,"new_ip":ip,"mac":event.mac,"source":source}),
+                ),
+                (
+                    "duplicate_mac",
+                    "critical",
+                    json!({"other_ips":self.other_ips,"new_ip":ip,"mac":event.mac,"source":source}),
+                ),
+            ] {
+                candidates.push(NewConflict {
+                    conflict_type: kind.into(),
+                    severity: severity.into(),
+                    ip: Some(ip.clone()),
+                    mac: event.mac.clone(),
+                    user_old: None,
+                    user_new: Some(event.user.clone()),
+                    source: source.clone(),
+                    details: Some(details.to_string()),
+                });
+            }
+        }
+        let mut detected = Vec::new();
+        for candidate in candidates {
+            if let Some(row) = insert_conflict_at(conn, candidate, now, event_id).await? {
+                detected.push(row);
+            }
+        }
+        Ok(detected)
+    }
+}
+
+#[cfg(test)]
+pub async fn detect_conflicts(
+    pool: &sqlx::SqlitePool,
+    event: &IdentityEvent,
+) -> Result<Vec<ConflictRecord>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let now = Utc::now();
+    let before = PriorState::read(&mut tx, event, now, false).await?;
+    let records = before.record(&mut tx, event, None, now).await?;
+    tx.commit().await?;
+    Ok(records)
+}
+
+async fn insert_conflict_at(
+    conn: &mut SqliteConnection,
+    new_conflict: NewConflict,
+    now: DateTime<Utc>,
+    event_id: Option<i64>,
+) -> Result<Option<ConflictRecord>> {
     let row = sqlx::query(
-        "SELECT id, conflict_type, severity, ip, mac, user_old, user_new, source, details, \
-                detected_at, resolved_at, resolved_by
-         FROM conflicts
-         WHERE id = ?",
+        "INSERT INTO conflicts (
+            conflict_type, severity, ip, mac, user_old, user_new, source, details, detected_at, event_id
+         )
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+         WHERE NOT EXISTS (
+             SELECT 1 FROM conflicts
+             WHERE conflict_type = ?1
+               AND COALESCE(ip, '') = COALESCE(?3, '')
+               AND COALESCE(mac, '') = COALESCE(?4, '')
+               AND COALESCE(user_old, '') = COALESCE(?5, '')
+               AND COALESCE(user_new, '') = COALESCE(?6, '')
+               AND resolved_at IS NULL
+               AND detected_at_utc > strftime('%Y-%m-%dT%H:%M:%fZ', ?9, '-5 minutes')
+         )
+         RETURNING id, conflict_type, severity, ip, mac, user_old, user_new, source, details,
+                   detected_at, resolved_at, resolved_by",
     )
-    .bind(inserted_id)
-    .fetch_one(pool)
+    .bind(new_conflict.conflict_type)
+    .bind(new_conflict.severity)
+    .bind(new_conflict.ip)
+    .bind(new_conflict.mac)
+    .bind(new_conflict.user_old)
+    .bind(new_conflict.user_new)
+    .bind(new_conflict.source)
+    .bind(new_conflict.details)
+    .bind(now)
+    .bind(event_id)
+    .fetch_optional(conn)
     .await?;
+    let Some(row) = row else { return Ok(None) };
 
     Ok(Some(ConflictRecord {
-        id: row.try_get("id").unwrap_or(0),
-        conflict_type: row.try_get("conflict_type").unwrap_or_default(),
-        severity: row.try_get("severity").unwrap_or_default(),
-        ip: row.try_get("ip").ok(),
-        mac: row.try_get("mac").ok(),
-        user_old: row.try_get("user_old").ok(),
-        user_new: row.try_get("user_new").ok(),
-        source: row.try_get("source").unwrap_or_default(),
-        details: row.try_get("details").ok(),
-        detected_at: row.try_get("detected_at").unwrap_or_else(|_| Utc::now()),
-        resolved_at: row.try_get("resolved_at").ok(),
-        resolved_by: row.try_get("resolved_by").ok(),
+        id: row.try_get("id")?,
+        conflict_type: row.try_get("conflict_type")?,
+        severity: row.try_get("severity")?,
+        ip: row.try_get("ip")?,
+        mac: row.try_get("mac")?,
+        user_old: row.try_get("user_old")?,
+        user_new: row.try_get("user_new")?,
+        source: row.try_get("source")?,
+        details: row.try_get("details")?,
+        detected_at: row.try_get("detected_at")?,
+        resolved_at: row.try_get("resolved_at")?,
+        resolved_by: row.try_get("resolved_by")?,
     }))
 }
 
@@ -254,11 +261,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dedup_window_ends_exactly_five_minutes_after_detection() {
+        let db = init_db("sqlite::memory:").await.unwrap();
+        let start: DateTime<Utc> = "2026-03-02T13:40:00.500Z".parse().unwrap();
+        let conflict = NewConflict {
+            conflict_type: "ip_user_change".into(),
+            severity: "warning".into(),
+            ip: Some("192.0.2.1".into()),
+            mac: None,
+            user_old: Some("alice".into()),
+            user_new: Some("bob".into()),
+            source: "AdLog".into(),
+            details: None,
+        };
+        for (elapsed_ms, expected) in [
+            (0, true),
+            (299_999, false),
+            (300_000, true),
+            (600_001, true),
+        ] {
+            let at = start + chrono::Duration::milliseconds(elapsed_ms);
+            let inserted = insert_conflict_at(
+                &mut db.pool().acquire().await.unwrap(),
+                conflict.clone(),
+                at,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(inserted.is_some(), expected, "elapsed_ms={elapsed_ms}");
+        }
+        sqlx::query("UPDATE conflicts SET detected_at = '2026-03-02 23:59:59.500'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let after_midnight = "2026-03-03T00:00:00Z".parse().unwrap();
+        assert!(insert_conflict_at(
+            &mut db.pool().acquire().await.unwrap(),
+            conflict,
+            after_midnight,
+            None
+        )
+        .await
+        .unwrap()
+        .is_none());
+    }
+
+    #[tokio::test]
     async fn test_conflict_dedup_keeps_distinct_user_transitions() {
         let db = init_db("sqlite::memory:").await.expect("init db failed");
 
-        let first = insert_conflict_if_not_recent(
-            db.pool(),
+        let mut conn = db.pool().acquire().await.unwrap();
+        let first = insert_conflict_at(
+            &mut conn,
             NewConflict {
                 conflict_type: "ip_user_change".to_string(),
                 severity: "warning".to_string(),
@@ -269,11 +324,13 @@ mod tests {
                 source: "AdLog".to_string(),
                 details: None,
             },
+            Utc::now(),
+            None,
         )
         .await
         .expect("insert first conflict failed");
-        let second = insert_conflict_if_not_recent(
-            db.pool(),
+        let second = insert_conflict_at(
+            &mut conn,
             NewConflict {
                 conflict_type: "ip_user_change".to_string(),
                 severity: "warning".to_string(),
@@ -284,11 +341,13 @@ mod tests {
                 source: "AdLog".to_string(),
                 details: None,
             },
+            Utc::now(),
+            None,
         )
         .await
         .expect("insert second conflict failed");
-        let duplicate = insert_conflict_if_not_recent(
-            db.pool(),
+        let duplicate = insert_conflict_at(
+            &mut conn,
             NewConflict {
                 conflict_type: "ip_user_change".to_string(),
                 severity: "warning".to_string(),
@@ -299,6 +358,8 @@ mod tests {
                 source: "AdLog".to_string(),
                 details: None,
             },
+            Utc::now(),
+            None,
         )
         .await
         .expect("insert duplicate conflict failed");

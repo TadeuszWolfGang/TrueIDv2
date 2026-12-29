@@ -1,24 +1,12 @@
-//! Integration tests for TrueID authentication flows.
-//!
-//! These tests require a running TrueID instance.
-//! Run explicitly: cargo test -p trueid-integration-tests -- --ignored
-//!
-//! Requires a running TrueID instance. Set TRUEID_TEST_URL env var
-//! (default: http://127.0.0.1:3000). Bootstrap admin must be created
-//! with TRUEID_ADMIN_USER=admin and TRUEID_TEST_ADMIN_PASS set locally.
-//!
-//! Run: TRUEID_TEST_URL=http://127.0.0.1:3000 cargo test -p trueid-integration-tests
+//! Authentication flows.
+//! Run `make test-integration` for a fresh local TLS server and database per case.
+
 mod support;
 
 use serde_json::Value;
-use support::{lock_suite, TestClient};
+use support::{admin_pass, lock_suite, TestClient};
 
 const ADMIN_USER: &str = "admin";
-
-fn admin_pass() -> String {
-    std::env::var("TRUEID_TEST_ADMIN_PASS")
-        .expect("TRUEID_TEST_ADMIN_PASS must be set for ignored integration tests")
-}
 
 // ── Tests ──────────────────────────────────────────────────
 

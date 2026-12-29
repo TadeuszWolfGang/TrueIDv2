@@ -65,6 +65,12 @@ def stub_session(result=None):
     return connection
 
 
+def receipt_page():
+    return {"high_water": 1, "anchor": "", "data": [
+        {"id": 1, "receipt": "a" * 64, "timestamp": "2026-03-01T10:00:00.123Z", "source": "Radius",
+         "raw_data": CANARIES["data"], "user": CANARIES["user"], "ip": "192.0.2.1"}]}
+
+
 def load_isolated_sync(directory):
     """Load a separate module without creating its source-adjacent state dir."""
     spec = importlib.util.spec_from_file_location(
@@ -73,7 +79,7 @@ def load_isolated_sync(directory):
     module = importlib.util.module_from_spec(spec)
     with mock.patch("os.makedirs") as mkdir:
         spec.loader.exec_module(module)
-    mkdir.assert_called_once_with(str(SYNC_DIR / "state"), exist_ok=True)
+    mkdir.assert_not_called()
     module.STATE_DIR = str(directory)
     module.LAST_TIMESTAMP_FILE = str(Path(directory) / "last_event_timestamp.txt")
     return module
@@ -286,14 +292,16 @@ class TrueIdResponseAndLogTests(unittest.TestCase):
             for operation in OPERATIONS:
                 with self.subTest(operation=operation):
                     api = mock.Mock()
-                    api.get_active_mappings.side_effect = requests.ConnectionError(raw)
-                    api.get_events_since.side_effect = requests.ConnectionError(raw)
+                    api.get_mapping_snapshot.side_effect = requests.ConnectionError(raw)
+                    api.get_event_page.side_effect = requests.ConnectionError(raw)
                     sycope = mock.Mock()
                     with self.assertLogs(level="DEBUG") as captured:
                         if operation == "mappings":
-                            self.assertEqual(sync.fetch_trueid_mappings(api), [])
+                            with self.assertRaises(requests.ConnectionError):
+                                sync.fetch_trueid_mappings(api)
                         else:
-                            sync.sync_events(sycope, api, {})
+                            with self.assertRaises(requests.ConnectionError):
+                                sync.sync_events(sycope, api, {})
                     self.assert_no_canaries(captured)
                     self.assertIn("ConnectionError", "\n".join(captured.output))
                     sycope.inject_data.assert_not_called()
@@ -303,39 +311,42 @@ class TrueIdResponseAndLogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="trueid-sync-transport-", dir="/tmp") as directory:
             sync = load_isolated_sync(directory)
             api = mock.Mock()
-            api.get_active_mappings.return_value = [{"user": CANARIES["data"]}]
-            api.get_events_since.return_value = [{
-                "timestamp": CANARIES["exception"], "raw_data": CANARIES["data"],
-                "user": CANARIES["user"], "ip": "192.0.2.1",
-            }]
+            api.get_mapping_snapshot.return_value = [{"user": CANARIES["data"]}]
+            page = receipt_page()
+            page["data"][0]["timestamp"] = CANARIES["exception"]
+            api.get_event_page.return_value = page
             sycope = mock.Mock()
             with self.assertLogs(level="DEBUG") as captured:
-                self.assertEqual(sync.fetch_trueid_mappings(api), api.get_active_mappings.return_value)
-                sync.sync_events(sycope, api, {})
+                self.assertEqual(sync.fetch_trueid_mappings(api), api.get_mapping_snapshot.return_value)
+                with self.assertRaises(ValueError):
+                    sync.sync_events(sycope, api, {})
             self.assert_no_canaries(captured)
-            sycope.inject_data.assert_called_once()
-            self.assertEqual(Path(sync.LAST_TIMESTAMP_FILE).read_text(), "0")
+            sycope.inject_data.assert_not_called()
+            self.assertFalse(Path(sync.cursor_path({})).exists())
 
-    def test_sync_since_value_is_sent_unchanged_without_logging_it(self):
+    def test_sync_cursor_sent_unchanged_without_logging_anchor(self):
         with tempfile.TemporaryDirectory(prefix="trueid-sync-transport-", dir="/tmp") as directory:
             sync = load_isolated_sync(directory)
             api = mock.Mock()
-            api.get_events_since.return_value = []
-            with mock.patch.object(sync, "read_last_timestamp", return_value=CANARIES["since"]):
-                with self.assertLogs(level="DEBUG") as captured:
-                    sync.sync_events(mock.Mock(), api, {})
-            api.get_events_since.assert_called_once_with(CANARIES["since"])
+            api.get_event_page.return_value = {"high_water": 13, "anchor": CANARIES["since"], "data": []}
+            sync.save_state(sync.cursor_path({}), {"id": 13, "receipt": CANARIES["since"]})
+            with self.assertLogs(level="DEBUG") as captured:
+                sync.fetch_trueid_mappings(mock.Mock(get_mapping_snapshot=lambda: []))
+                sync.sync_events(mock.Mock(), api, {})
+            api.get_event_page.assert_called_once_with(13, 1000)
             self.assert_no_canaries(captured)
 
     def test_sync_injection_failure_does_not_log_raw_exception_or_advance_state(self):
         with tempfile.TemporaryDirectory(prefix="trueid-sync-transport-", dir="/tmp") as directory:
             sync = load_isolated_sync(directory)
             api = mock.Mock()
-            api.get_events_since.return_value = [{"timestamp": 1712148627, "user": CANARIES["data"]}]
+            api.get_event_page.return_value = receipt_page()
             sycope = mock.Mock()
             sycope.inject_data.side_effect = sync.SycopeError(" ".join(CANARIES.values()))
             with self.assertLogs(level="DEBUG") as captured:
-                sync.sync_events(sycope, api, {})
+                with self.assertRaises(sync.SycopeError):
+                    sync.sync_events(sycope, api, {})
+            self.assertFalse(Path(sync.cursor_path({})).exists())
             self.assert_no_canaries(captured)
             self.assertIn("SycopeError", "\n".join(captured.output))
             self.assertFalse(Path(sync.LAST_TIMESTAMP_FILE).exists())
@@ -345,12 +356,12 @@ class TrueIdResponseAndLogTests(unittest.TestCase):
             sync = load_isolated_sync(directory)
             with self.assertLogs(level="DEBUG") as captured:
                 lookup, summary = sync.merge_lookup_data(
-                    {"file": {"rows": []}},
+                    {"file": {"columns": sync.CSV_COLUMNS, "rows": []}},
                     [{"ip": "2001:db8::" + CANARIES["data"], "user": CANARIES["user"]}],
                     {},
                 )
             self.assertEqual(lookup["file"]["rows"], [])
-            self.assertEqual(summary, {"added": 0, "modified": 0, "unchanged": 0})
+            self.assertEqual(summary, {"added": 0, "modified": 0, "unchanged": 0, "deleted": 0, "manual": 0})
             self.assert_no_canaries(captured)
 
 

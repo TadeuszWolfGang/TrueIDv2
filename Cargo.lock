@@ -2087,16 +2087,21 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "csv",
  "hostname",
  "quick-xml",
+ "rand 0.8.8",
  "rustls",
  "serde",
+ "serde_json",
+ "sqlx",
  "tokio",
  "tokio-rustls",
  "toml",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "trueid-agent-wire",
  "windows",
  "windows-service",
 ]
@@ -3842,6 +3847,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "trueid-agent-wire"
+version = "0.8.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "trueid-cli"
 version = "0.8.0"
 dependencies = [
@@ -3874,6 +3888,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tracing",
+ "trueid-agent-wire",
 ]
 
 [[package]]
@@ -3894,6 +3909,7 @@ dependencies = [
  "net-identity-adapter-ad-logs",
  "net-identity-adapter-dhcp-logs",
  "net-identity-adapter-radius",
+ "net-identity-agent",
  "once_cell",
  "regex",
  "reqwest",
@@ -3944,6 +3960,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tokio-stream",
  "totp-rs",
  "tower",
  "tower-http 0.7.1",

@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use argon2::{
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier},
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Algorithm, Argon2, Params, Version,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -26,14 +26,14 @@ use crate::model::{
 /// Parameters: `pepper` — optional pepper prepended to password.
 /// Returns: configured `Argon2` instance.
 fn argon2_hasher(pepper: Option<&str>) -> Argon2<'_> {
-    let params = Params::new(19456, 2, 1, Some(32)).expect("valid argon2 params");
+    let params = Params::new(STANDARD_MEMORY_KIB, 2, 1, Some(32)).expect("valid argon2 params");
     let mut builder = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     if let Some(p) = pepper {
         builder = Argon2::new_with_secret(
             p.as_bytes(),
             Algorithm::Argon2id,
             Version::V0x13,
-            Params::new(19456, 2, 1, Some(32)).expect("valid argon2 params"),
+            Params::new(STANDARD_MEMORY_KIB, 2, 1, Some(32)).expect("valid argon2 params"),
         )
         .expect("valid argon2 secret");
     }
@@ -63,6 +63,65 @@ pub fn verify_password(password: &str, hash: &str, pepper: Option<&str>) -> Resu
         .map_err(|e| anyhow::anyhow!("invalid password hash format: {e}"))?;
     let hasher = argon2_hasher(pepper);
     Ok(hasher.verify_password(password.as_bytes(), &parsed).is_ok())
+}
+
+// Keep both permits with the blocking task if its HTTP future is cancelled.
+// The PHC parameter may differ for users created by an earlier release.
+const ARGON_MEMORY_KIB: u32 = 65_536;
+const STANDARD_MEMORY_KIB: u32 = 19_456;
+static PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static PASSWORD_MEMORY: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(ARGON_MEMORY_KIB as usize);
+static PASSWORD_ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(18);
+
+async fn password_job<T: Send + 'static>(
+    memory: u32,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    anyhow::ensure!(
+        (1..=ARGON_MEMORY_KIB).contains(&memory),
+        "unsupported password memory cost"
+    );
+    let admitted = PASSWORD_ADMISSION
+        .try_acquire()
+        .context("password queue full")?;
+    let start = std::time::Instant::now();
+    let cpu = PASSWORD_WORK.acquire().await?;
+    let budget = PASSWORD_MEMORY.acquire_many(memory).await?;
+    tokio::task::spawn_blocking(move || {
+        let _permits=(admitted,cpu,budget);
+        tracing::debug!(target:"trueid_password_work", wait_us=start.elapsed().as_micros(), memory_kib=memory, "password job started");
+        work()
+    }).await?
+}
+
+pub async fn hash_password_async(password: &str, pepper: Option<&str>) -> Result<String> {
+    let password = password.to_owned();
+    let pepper = pepper.map(str::to_owned);
+    password_job(STANDARD_MEMORY_KIB, move || {
+        hash_password(&password, pepper.as_deref())
+    })
+    .await
+}
+
+pub async fn verify_password_async(
+    password: &str,
+    hash: &str,
+    pepper: Option<&str>,
+) -> Result<bool> {
+    let memory = hash
+        .split('$')
+        .flat_map(|part| part.split(','))
+        .find_map(|param| param.strip_prefix("m="))
+        .context("missing password memory cost")?
+        .parse::<u32>()?;
+    let hash = hash.to_owned();
+    let password = password.to_owned();
+    let pepper = pepper.map(str::to_owned);
+    password_job(memory, move || {
+        verify_password(&password, &hash, pepper.as_deref())
+    })
+    .await
 }
 
 /// Computes SHA-256 hex digest of the input.
@@ -109,6 +168,29 @@ fn user_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
 // ── User methods ───────────────────────────────────────────
 
 impl Db {
+    /// Creating the first account and requiring its password change must be
+    /// atomic. The conditional INSERT also serializes concurrent web starts.
+    pub async fn bootstrap_admin(
+        &self,
+        username: &str,
+        password: &str,
+        require_change: bool,
+    ) -> Result<Option<i64>> {
+        anyhow::ensure!(!username.trim().is_empty() && password.len() >= 12,
+            "An empty user database requires TRUEID_ADMIN_USER and TRUEID_ADMIN_PASS (minimum 12 characters)");
+        let hash = hash_password_async(password, self.pepper()).await?;
+        Ok(sqlx::query_scalar(
+            "INSERT INTO users (username,password_hash,role,force_password_change)
+           SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM users) RETURNING id",
+        )
+        .bind(username)
+        .bind(hash)
+        .bind(UserRole::Admin.to_string())
+        .bind(require_change)
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
     /// Creates a new user with a hashed password.
     ///
     /// Parameters: `username`, `password` (plaintext), `role`.
@@ -119,7 +201,7 @@ impl Db {
         password: &str,
         role: UserRole,
     ) -> Result<User> {
-        let pw_hash = hash_password(password, self.pepper())?;
+        let pw_hash = hash_password_async(password, self.pepper()).await?;
         let role_str = role.to_string();
         sqlx::query(
             "INSERT INTO users (username, password_hash, role)
@@ -221,7 +303,7 @@ impl Db {
     ///
     /// Parameters: `user_id`, `new_password` (plaintext).
     pub async fn change_password(&self, user_id: i64, new_password: &str) -> Result<()> {
-        let pw_hash = hash_password(new_password, self.pepper())?;
+        let pw_hash = hash_password_async(new_password, self.pepper()).await?;
         let mut tx = self.pool().begin().await?;
         sqlx::query(
             "UPDATE users
@@ -549,7 +631,8 @@ impl Db {
         provider: &str,
         role: UserRole,
     ) -> Result<User> {
-        let placeholder_hash = hash_password(&format!("oidc:{subject}:{provider}"), self.pepper())?;
+        let placeholder_hash =
+            hash_password_async(&format!("oidc:{subject}:{provider}"), self.pepper()).await?;
         sqlx::query(
             "INSERT INTO users (username, password_hash, role, auth_source, oidc_subject, oidc_provider)
              VALUES (?, ?, ?, 'oidc', ?, ?)",
@@ -659,7 +742,9 @@ impl Db {
         new_hash: &str,
         new_expires_at: DateTime<Utc>,
     ) -> Result<Option<Session>> {
-        let mut tx = self.pool().begin().await?;
+        // Reserve the writer before reading so a concurrent commit cannot
+        // invalidate the snapshot before the token is revoked.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
 
         // Find old session (including revoked ones for reuse detection).
         let old_row = sqlx::query(
@@ -1067,22 +1152,28 @@ impl Db {
 
 // ── Audit log methods ──────────────────────────────────────
 
+pub struct AuditPrincipal<'a> {
+    pub user_id: Option<i64>,
+    pub username: &'a str,
+    pub principal_type: &'a str,
+}
+
 impl Db {
     /// Appends an entry to the audit log.
-    ///
-    /// Parameters: all audit fields (most are optional for flexibility).
-    #[allow(clippy::too_many_arguments)]
     pub async fn write_audit_log(
         &self,
-        user_id: Option<i64>,
-        username: &str,
-        principal_type: &str,
+        principal: AuditPrincipal<'_>,
         action: &str,
         target: Option<&str>,
         details: Option<&str>,
         ip_address: Option<&str>,
         request_id: Option<&str>,
     ) -> Result<()> {
+        let AuditPrincipal {
+            user_id,
+            username,
+            principal_type,
+        } = principal;
         sqlx::query(
             "INSERT INTO audit_log (user_id, username, principal_type, action, target, details, ip_address, request_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

@@ -1,7 +1,7 @@
 //! Password policy loading and validation helpers.
 
 use trueid_common::db::Db;
-use trueid_common::db_auth::verify_password;
+use trueid_common::db_auth::verify_password_async;
 
 /// Runtime password policy loaded from config table.
 pub struct PasswordPolicy {
@@ -82,7 +82,8 @@ impl PasswordPolicy {
             .await
             .map_err(|_| "Failed to validate password history".to_string())?;
         for hash in rows {
-            let reused = verify_password(password, &hash, db.pepper())
+            let reused = verify_password_async(password, &hash, db.pepper())
+                .await
                 .map_err(|_| "Failed to validate password history".to_string())?;
             if reused {
                 return Err(format!(

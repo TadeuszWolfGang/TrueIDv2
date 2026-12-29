@@ -1,0 +1,27 @@
+# Native web HTTPS. Only these three files are visible inside web.
+services:
+  web:
+    ports: !override
+      - "${WEB_BIND_IP:-0.0.0.0}:${WEB_HTTPS_PORT:-443}:3000"
+    volumes:
+      - type: bind
+        source: ${WEB_TLS_DIR:-./tls/web}/web.pem
+        target: /app/web-tls/web.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${WEB_TLS_DIR:-./tls/web}/web-key.pem
+        target: /app/web-tls/web-key.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${WEB_TLS_DIR:-./tls/web}/ca.pem
+        target: /app/web-tls/ca.pem
+        read_only: true
+        bind: {create_host_path: false}
+    environment:
+      TLS_CERT: /app/web-tls/web.pem
+      TLS_KEY: /app/web-tls/web-key.pem
+      TRUEID_CA_CERT: /app/web-tls/ca.pem
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/trueid-probe", "web-https", "${WEB_TLS_HOST:-localhost}"]

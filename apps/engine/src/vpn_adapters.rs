@@ -6,8 +6,8 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::Sender;
 use tracing::{info, warn};
+use trueid_common::intake::EventSender;
 use trueid_common::model::{IdentityEvent, SourceType};
 
 const MAX_PACKET_SIZE: usize = 4096;
@@ -191,12 +191,21 @@ pub fn parse_vpn_syslog(text: &str) -> Option<IdentityEvent> {
 ///
 /// Parameters: `bind_addr` - UDP bind address, `sender` - event channel sender.
 /// Returns: listener lifecycle result.
-pub async fn run_vpn_listener(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> Result<()> {
+pub async fn run_vpn_listener(
+    bind_addr: SocketAddr,
+    sender: EventSender,
+    on_bound: impl FnOnce(),
+) -> Result<()> {
     let socket = UdpSocket::bind(bind_addr).await?;
+    on_bound();
     info!(%bind_addr, "VPN syslog listener started");
     let mut buf = vec![0u8; MAX_PACKET_SIZE];
     loop {
-        let (len, peer) = socket.recv_from(&mut buf).await?;
+        let (len, peer) = tokio::select! {
+            biased;
+            _ = sender.stopped() => return Ok(()),
+            result = socket.recv_from(&mut buf) => result?,
+        };
         let text = String::from_utf8_lossy(&buf[..len]);
         if let Some(event) = parse_vpn_syslog(&text) {
             if let Err(e) = sender.send(event).await {

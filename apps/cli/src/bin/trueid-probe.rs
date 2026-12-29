@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 fn usage() -> &'static str {
-    "Usage: trueid-probe tcp <host:port> | file-nonempty <path>"
+    "Usage: trueid-probe engine-ready <loopback:port> | web-https <certificate-host> | tcp <host:port> | file-nonempty <path>"
 }
 
 fn probe_tcp(target: &str) -> Result<(), String> {
@@ -29,7 +29,8 @@ fn probe_file_nonempty(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(mode) = args.next() else {
         eprintln!("{}", usage());
@@ -45,6 +46,19 @@ fn main() -> ExitCode {
     }
 
     let result = match mode.as_str() {
+        "web-https" => match trueid_cli::local_web_https(&target).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("web not ready".into()),
+            Err(err) => Err(format!("web HTTPS probe failed: {err:#}")),
+        },
+        "engine-ready" => match target.parse() {
+            Ok(addr) => match trueid_cli::engine_ready(addr).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("engine not ready".into()),
+                Err(err) => Err(format!("engine probe failed: {err}")),
+            },
+            Err(_) => Err("invalid socket address".into()),
+        },
         "tcp" => probe_tcp(&target),
         "file-nonempty" => probe_file_nonempty(&target),
         _ => {

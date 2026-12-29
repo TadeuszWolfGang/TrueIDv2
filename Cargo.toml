@@ -7,6 +7,7 @@ members = [
   "crates/adapter-dhcp-logs",
   "crates/utils",
   "crates/agent",
+  "crates/agent-wire",
   "apps/engine",
   "apps/cli",
   "apps/web",

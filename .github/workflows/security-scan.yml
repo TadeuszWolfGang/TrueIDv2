@@ -21,6 +21,16 @@ env:
 # dependency (an external event, not a code change) used to fail `sast` and
 # silently skip container-scan and DAST for as long as it stayed unfixed.
 jobs:
+  integration:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Isolated auth and RBAC tests
+        run: make test-integration
+
   sast:
     runs-on: ubuntu-26.04
     steps:
@@ -29,8 +39,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain and components
+        run: rustup show active-toolchain
 
       - name: Install SAST dependencies
         run: |
@@ -61,22 +71,19 @@ jobs:
       - name: Backup and restore safety regressions
         run: python3 -I -B -m unittest discover -v -s scripts -p test_backup_restore.py
 
-      - name: Rust fmt check
-        run: cargo fmt --all -- --check
+      - name: Rust format and Clippy checks
+        run: make lint
 
       - name: Dashboard bootstrap regression tests
         run: node --test scripts/test-dashboard-bootstrap.cjs
 
       - name: Rust workspace tests
-        run: cargo test --workspace --locked
+        run: make test
 
       - name: ZAP report policy tests
         run: |
           python3 -m unittest scripts/test_check_zap_report.py
           python3 scripts/check-csp-assets.py
-
-      - name: Rust clippy (security-focused lints)
-        run: cargo clippy --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious -D clippy::perf
 
       - name: Upload SAST artifacts
         uses: actions/upload-artifact@v7
@@ -214,20 +221,13 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Start stack (prod-like)
-        run: docker compose up -d --build
+        run: docker compose up -d --build --wait --wait-timeout 120
 
-      - name: Wait for healthy services
+      - name: Verify engine and web readiness
         run: |
-          for i in {1..20}; do
-            if docker compose ps | grep -q "engine.*healthy" && docker compose ps | grep -q "web.*healthy"; then
-              exit 0
-            fi
-            sleep 3
-          done
-          echo "Services not healthy in time"
-          docker compose ps
-          docker compose logs --tail=200
-          exit 1
+          set -euo pipefail
+          docker compose ps --all --format json engine web | python3 -I scripts/check_readiness.py
+          python3 -I scripts/check_readiness.py http://127.0.0.1:3000
 
       - name: Ensure engine admin port 8080 is not public
         run: |

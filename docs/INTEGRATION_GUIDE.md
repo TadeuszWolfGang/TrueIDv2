@@ -46,12 +46,13 @@ TrueID engine exposes five listeners — three legacy (UDP/TCP) and two TLS:
 | Listener | Default Port | Protocol | Expected Input |
 |----------|-------------|----------|----------------|
 | AD Syslog | UDP/TCP **5514** | Syslog (JSON or text) | Windows Security events **4624** (Logon) and **4768** (Kerberos TGT) containing `TargetUserName` and `IpAddress` fields |
-| AD TLS | TCP **5615** | TLS + RFC 5425 | `TrueID-Agent: AD_LOGON user=... ip=... event_id=... status=...` (from TrueID Agent) |
+| AD TLS | TCP **5615** | Octet-counted mTLS | `TrueID-Agent: WINDOWS` JSON with `kind = "ad"` |
 | RADIUS | UDP **1813** | Native RADIUS | Standard **Accounting-Request** packets (RFC 2866) with `User-Name` and `Framed-IP-Address` attributes |
 | DHCP Syslog | UDP **5516** | Syslog (text) | ISC dhcpd–style `DHCPACK on <ip> to <mac>` messages |
-| DHCP TLS | TCP **5617** | TLS + RFC 5425 | `TrueID-Agent: DHCP_LEASE ip=... mac=... hostname=... lease=...` (from TrueID Agent) |
+| DHCP TLS | TCP **5617** | Octet-counted mTLS | `TrueID-Agent: WINDOWS` JSON with `kind = "dhcp"` |
 
-All ports are configurable via `.env`:
+For a standalone engine, configure these environment variables. For Docker
+Compose, use the [agent mTLS overlay](DEPLOYMENT.md#agent-mtls-engine-listeners).
 
 ```env
 # Legacy syslog adapters (NXLog / rsyslog)
@@ -101,10 +102,10 @@ The **TrueID Agent** (`net-identity-agent`) is a native Rust binary that runs di
 |---------|-------------|-------------------|
 | Install complexity | Single binary + `config.toml` | MSI + XML config, syslog formatting |
 | Transport | **TCP + mutual TLS** (encrypted, authenticated) | UDP syslog (plaintext by default) |
-| Offline buffering | Built-in **ring buffer** — events queued when server is down, flushed on reconnect | Lost on UDP; TCP blocks on disconnect |
+| Offline buffering | Bounded SQLite queue, persisted source positions and commit receipts | UDP can lose events |
 | Reconnect | Automatic **exponential backoff** (5s → 60s max) | Depends on module; UDP has no reconnect |
 | Heartbeats | Sends health status every 60s (hostname, uptime, events sent/dropped) | Not available |
-| Event parsing | Native Windows Event Log API (`EvtSubscribe`) — real-time, zero-copy XML | NXLog `im_msvistalog` — similar, but extra serialization step |
+| Event parsing | Windows Event Log XML or local DHCP IPv4 audit files | NXLog `im_msvistalog` or `im_file` |
 | Windows Service | Built-in `install` / `uninstall` subcommands | Separate MSI service |
 | Covers | AD **and** DHCP in one binary (mode: `ad`, `dhcp`, `both`) | Separate configs per source |
 | RADIUS | Not applicable — RADIUS uses native UDP protocol, not syslog | Not applicable |
@@ -122,21 +123,23 @@ The **TrueID Agent** (`net-identity-agent`) is a native Rust binary that runs di
   ────────────────────────              ──────────────
 
   ┌──────────────────────┐              ┌──────────────────────┐
-  │  Windows Event Log   │              │                      │
-  │  (Security / DHCP)   │              │  AD TLS Listener     │
+  │  Security XML and    │              │                      │
+  │  DHCP files or XML   │              │  AD TLS Listener     │
   │         │            │     TLS      │  TCP :5615           │
-  │    EvtSubscribe      │────────────► │                      │
+  │    AD collector      │────────────► │                      │
   │         │            │              ├──────────────────────┤
   │  ┌──────────────┐   │              │                      │
   │  │ TrueID Agent │   │     TLS      │  DHCP TLS Listener   │
   │  │ (service)    │───│────────────► │  TCP :5617           │
   │  └──────────────┘   │              │                      │
-  │    Ring buffer       │              │  Heartbeat handler   │
+  │    Shared queue      │              │  Heartbeat handler   │
   │    Heartbeat 60s     │              │  Agent status in DB  │
   └──────────────────────┘              └──────────────────────┘
 ```
 
-The agent subscribes to the Windows Event Log in real time, parses XML events, formats them as structured syslog messages prefixed with `TrueID-Agent:`, wraps them in RFC 5425 octet-counted frames, and sends them over mutual TLS to the engine.
+Upgrade the engine first. The agent sends new Windows observations over mutual TLS.
+Select the DHCP source on each host and verify [task 05](WINDOWS_AGENT.md#check-task-05)
+against the engine's history and active mappings.
 
 ### 3.3 Build the Agent
 
@@ -157,46 +160,49 @@ The resulting binary is at `target/release/net-identity-agent.exe` (Windows) or 
 
 ### 3.4 Generate TLS Certificates
 
-The agent requires mutual TLS — both the server and the agent authenticate each other with certificates signed by the same CA.
+The agent verifies the engine name from `[target].server` against the server
+certificate's Subject Alternative Name (SAN). Request a DNS SAN for a hostname
+or an IP SAN for an IP address. For example, `server = "trueid.example.com"`
+requires `DNS:trueid.example.com`. Use a separate client certificate per agent.
 
-**On the TrueID server** (or any PKI workstation):
+For an existing deployment, have your PKI issue a replacement server
+certificate with the correct SAN under the trusted CA. Keep verification enabled.
+For a new private CA, run the following from the repository root on a protected
+PKI workstation with Bash, OpenSSL and Python 3. Use a fresh private directory
+outside the checkout. The script creates unencrypted private keys.
 
 ```bash
-cd certs/
-
-# 1. Create a CA (one-time, shared by server + all agents)
-openssl req -x509 -newkey rsa:4096 -days 3650 -nodes \
-    -keyout ca-key.pem -out ca.pem \
-    -subj "/CN=TrueID CA"
-
-# 2. Server certificate (for the TrueID engine)
-openssl req -newkey rsa:4096 -nodes \
-    -keyout server-key.pem -out server.csr \
-    -subj "/CN=trueid-server"
-openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem \
-    -CAcreateserial -out server.pem -days 365
-
-# 3. Agent certificate (one per Windows host)
-openssl req -newkey rsa:4096 -nodes \
-    -keyout agent-dc01-key.pem -out agent-dc01.csr \
-    -subj "/CN=DC01"
-openssl x509 -req -in agent-dc01.csr -CA ca.pem -CAkey ca-key.pem \
-    -CAcreateserial -out agent-dc01.pem -days 365
+export CERT_DIR="$HOME/trueid-private-pki"
+./scripts/gen-certs.sh trueid.example.com
 ```
 
-Copy to the Windows host:
-- `ca.pem` → `C:\TrueID\certs\ca.pem`
-- `agent-dc01.pem` → `C:\TrueID\certs\agent.pem`
-- `agent-dc01-key.pem` → `C:\TrueID\certs\agent-key.pem`
+Replace `trueid.example.com` with the exact engine host or IP, without a scheme
+or port. Omitting the argument selects `trueid-server`. The generator refuses
+to replace existing credentials. Keep `ca-key.pem` on the PKI workstation.
+Transfer the following files over a protected channel and allow only the
+service account and administrators to read the private key on each host.
 
-Copy to the TrueID server:
-- `ca.pem` → `./certs/ca.pem`
-- `server.pem` → `./certs/server.pem`
-- `server-key.pem` → `./certs/server-key.pem`
+Copy to the first Windows host:
+- `ca.pem` → `C:\TrueID\certs\ca.pem`
+- `agent.pem` → `C:\TrueID\certs\agent.pem`
+- `agent-key.pem` → `C:\TrueID\certs\agent-key.pem`
+
+For an additional host, run `./scripts/gen-certs.sh agent AD01` with the
+same `CERT_DIR`. Install `ad01.pem` and `ad01-key.pem` under the agent filenames
+above on that host, together with `ca.pem`.
+
+Copy only `ca.pem`, `server.pem` and `server-key.pem` to the TrueID engine.
+Use `./certs/` for the standalone example below or `TLS_CERT_DIR` (default
+`./tls/`) for Compose. Ensure the engine process can read its key.
+
+Run `python3 -IB scripts/test_gen_certs.py -v` to check the generator with
+temporary credentials. The test verifies mutual TLS in memory and checks
+that a mismatched server name or IP is rejected.
 
 ### 3.5 Enable TLS Listeners on the Engine
 
-In TrueID's `.env` (server side):
+For Compose, enable [the agent overlay](DEPLOYMENT.md#agent-mtls-engine-listeners).
+For a standalone engine, set the following in the service environment:
 
 ```env
 TLS_CA_CERT=./certs/ca.pem
@@ -221,7 +227,7 @@ Create `C:\TrueID\config.toml` on the Windows host:
 # ─── TrueID Agent Configuration ───
 
 [target]
-# TrueID engine hostname or IP
+# Match the DNS or IP SAN in the engine certificate.
 server = "trueid.example.com"
 # Ports must match engine's AD_TLS_BIND / DHCP_TLS_BIND
 ad_port = 5615
@@ -239,11 +245,22 @@ client_key  = "C:\\TrueID\\certs\\agent-key.pem"
 #   both — collect both AD and DHCP events
 mode = "ad"
 
-# Optional: override system hostname (used in syslog headers and heartbeats)
-# hostname = "DC01"
+# Optional agent name for observations and heartbeats
+# hostname = "AD01"
 
-# Ring buffer capacity — events buffered when TrueID is unreachable
+# Shared queue limit across AD and DHCP (1–1024)
 buffer_size = 1000
+# Optional absolute path in a private, writable local directory
+# queue_path = 'C:\TrueID\config.queue.sqlite3'
+
+# For dhcp or both mode, uncomment to read local IPv4 audit files.
+# dhcp_audit_dir = 'C:\Windows\System32\dhcp'
+
+# Optional verified AD account alias. Uncomment all four lines together.
+# [[agent.ad_aliases]]
+# account = "alexdoe"
+# domain = "EXAMPLE.TEST"
+# netbios = "EXAMPLE"
 
 [connection]
 # Seconds between reconnect attempts (exponential backoff, max 60s)
@@ -272,58 +289,67 @@ keepalive_secs = 30
 | **4769** | Kerberos service ticket requested | `TargetUserName`, `IpAddress`, `IpPort`, `Status` |
 | **4770** | Kerberos service ticket renewed | `TargetUserName`, `IpAddress`, `IpPort`, `Status` |
 
-The agent uses the Windows `EvtSubscribe` API with `EvtSubscribeToFutureEvents` — it subscribes in real time and processes only new events (no backlog on startup).
+The agent converts IPv4-mapped addresses such as `::ffff:10.0.1.42` to `10.0.1.42`.
+With the optional alias above, `alexdoe` and `alexdoe@EXAMPLE.TEST` share one
+session name when domain evidence agrees. A short name requires a matching
+`TargetDomainName`. Verify each alias before configuring it.
 
-IPv4-mapped IPv6 addresses (e.g., `::ffff:10.0.1.42`) are automatically stripped to `10.0.1.42`.
+**DHCP mode** uses one source for assignments (10), renewals (11), releases
+(12) and denials (15). On the Windows Server 2025 lab host, codes 10 and 12
+appeared in audit files. Use `Get-DhcpServerAuditLog` to identify the local
+directory, enable [audit logging](#91-enable-dhcp-audit-logging) and set
+`dhcp_audit_dir` to its absolute path. Omit the option only if
+`Microsoft-Windows-DHCP-Server/Operational` supplies the expected XML lease
+records. Both sources start with new events only. See [source selection and
+rotation](WINDOWS_AGENT.md#select-the-source).
 
-**DHCP mode** subscribes to `Microsoft-Windows-DHCP-Server/Operational`:
+### 3.8 Agent Wire Format
 
-| Event ID | Name | Extracted Fields |
-|----------|------|-----------------|
-| **10** | New lease | `IPAddress`, `MACAddress`, `HostName`, `LeaseDuration` |
-| **11** | Lease renewed | `IPAddress`, `MACAddress`, `HostName`, `LeaseDuration` |
-| **12** | Lease released | `IPAddress`, `MACAddress`, `HostName`, `LeaseDuration` |
-| **15** | Lease denied (NACK) | `IPAddress`, `MACAddress`, `HostName`, `LeaseDuration` |
+The agent sends `<length> <payload>\n` over mTLS. The decimal length counts
+only the UTF-8 bytes of the payload. Upgrade the engine to schema 0043 first.
+For each observation, prefix the examples below with
+`TrueID-Agent: DELIVERY1 <32 lowercase hex digits> ` before calculating the
+length. On commit the engine replies `ACK <same ID>\n`. The agent keeps one
+in-flight frame per feed. It saves deliveries and source positions on disk and
+retries the original bytes with the same ID across restarts. Allow the service
+to write to the config directory or specify a separate `queue_path`.
+Heartbeats do not use this prefix or require receipts. The synthetic examples below show
+the inner payloads. See [recovery and retention limits](WINDOWS_AGENT.md#agent-recovery).
 
-### 3.8 Syslog Wire Format
+**AD on 5615** stores the original name in `raw_user` when an alias changes it.
 
-The agent formats events as syslog messages and wraps them in RFC 5425 octet-counted frames for reliable TCP transport:
-
-**AD event:**
+```text
+TrueID-Agent: WINDOWS {"observation":{"kind":"ad","agent":"AD01","event_id":4768,"record_id":101,"source_time":"2025-01-15T12:00:00Z","status":"0x0","ip":"192.0.2.100","user":"alexdoe@EXAMPLE.TEST","raw_user":"alexdoe","mac":null,"port":"51000","lease_seconds":null},"outcome":"success"}
 ```
-<13>Feb  7 14:22:05 DC01 TrueID-Agent: AD_LOGON user=jan.kowalski ip=10.0.1.42 port=52431 event_id=4768 status=0x0
+
+**DHCP on 5617** uses a synthetic record ID for file rows. A zero lease duration
+in this example means that the file supplies no duration.
+
+```text
+TrueID-Agent: WINDOWS {"observation":{"kind":"dhcp","agent":"AD01","event_id":10,"record_id":5658491456814317568,"source_time":"2025-01-15T12:00:00Z","status":null,"ip":"192.0.2.100","user":"client01","dhcp_audit":true,"mac":"020000000042","port":null,"lease_seconds":0},"outcome":"success"}
 ```
 
-**DHCP event:**
-```
-<13>Feb  7 14:22:05 DHCP01 TrueID-Agent: DHCP_LEASE ip=10.0.1.42 mac=00:1A:2B:3C:4D:5E hostname=LAPTOP-JAN lease=86400
+**Heartbeats** report agent counters every 60 seconds on the AD connection
+when configured, otherwise on DHCP.
+
+```text
+<13>Jan 15 12:01:00 AD01 TrueID-Agent: HEARTBEAT hostname=AD01 uptime=60 events_sent=4 events_dropped=0 transport=tls events_received=4 events_pending=0 events_retried=0 peak_pending=2
 ```
 
-**Heartbeat (every 60 seconds):**
-```
-<13>Feb  7 14:23:05 DC01 TrueID-Agent: HEARTBEAT hostname=DC01 uptime=3600 events_sent=142 events_dropped=0 transport=tls
-```
-
-Each message is framed as: `<length> <payload>\n` (e.g., `128 <13>Feb  7 ...`).
-
-The engine parses these on the TLS listeners (ports 5615/5617), extracts identity data, and processes heartbeats to track agent health in the database.
+The engine recomputes the outcome. Legacy `AD_LOGON` and `DHCP_LEASE`
+messages with valid IPs are history-only.
 
 ### 3.9 Test in Dry-Run Mode
 
-Before deploying with TLS, test event parsing locally on the Windows host:
+Check configuration loading locally on the Windows host.
 
 ```powershell
 cd C:\TrueID
 .\net-identity-agent.exe -c config.toml run --dry-run
 ```
 
-Dry-run mode does **not** connect to the server — it prints sample formatted syslog messages to the console so you can verify parsing works:
-
-```
-INFO Sample AD syslog:   <13>Feb  7 14:22:05 DC01 TrueID-Agent: AD_LOGON user=jan.kowalski ip=10.0.1.50 port=52431 event_id=4768 status=0x0
-INFO Sample DHCP syslog: <13>Feb  7 14:22:05 DC01 TrueID-Agent: DHCP_LEASE ip=10.0.1.50 mac=AA:BB:CC:DD:EE:FF hostname=WORKSTATION01 lease=86400
-INFO Dry-run complete. Press Ctrl+C to exit.
-```
+Dry-run prints legacy sample messages and waits for Ctrl+C. Use live mode
+to verify XML or file collection, TLS and the current JSON payload.
 
 ### 3.10 Run Interactively (Console Mode)
 
@@ -334,22 +360,9 @@ cd C:\TrueID
 .\net-identity-agent.exe -c config.toml run
 ```
 
-The agent will:
-1. Load `config.toml`
-2. Connect to the TrueID engine via TLS
-3. Subscribe to Windows Event Log in real time
-4. Forward events as they occur
-5. Send heartbeats every 60 seconds
-6. Buffer events if the connection drops, flush on reconnect
-
-Check the console for:
-```
-INFO Starting agent hostname="DC01" mode=Ad
-INFO TLS connection established server="trueid.example.com" port=5615
-INFO Subscribed to event log channel="Security"
-INFO Agent running — press Ctrl+C to stop
-INFO Sending heartbeat uptime=60 sent=3 dropped=0
-```
+Generate a fresh logon or lease while the agent runs. Check the console for
+read or connection errors and confirm the record in `/api/v1/events`.
+The heartbeat alone does not establish that either source is delivering events.
 
 ### 3.11 Install as a Windows Service
 
@@ -415,22 +428,22 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\verify_trueid_agent.p
 powershell -ExecutionPolicy Bypass -File .\scripts\windows\verify_trueid_agent.ps1 -RestartService
 ```
 
-Validated lab example:
+Example service view
 
-![Validated Windows service state and TLS session](images/lab-2026-04-03/windows-agent-service-evidence.png)
+![Windows service state and TLS session](images/lab-2026-04-03/windows-agent-service-evidence.png)
 
-### 3.12 Enable Audit Policies (Same as NXLog)
+### 3.12 Enable Audit Policies
 
-The agent reads the same Windows Event Log as NXLog — the same audit policies must be enabled on the Domain Controller. See [Section 4.2](#42-enable-audit-policies-on-the-domain-controller) for full instructions.
-
-Quick version:
+For AD, enable success and failure auditing on the test domain controller.
+For DHCP files, use [DHCP audit logging](#91-enable-dhcp-audit-logging).
 
 ```
 # Group Policy → Domain Controllers OU:
 Computer Configuration → Policies → Windows Settings → Security Settings
   → Advanced Audit Policy Configuration → Audit Policies:
-    Logon/Logoff → Audit Logon: Success
-    Account Logon → Audit Kerberos Authentication Service: Success
+    Logon/Logoff → Audit Logon → Success and Failure
+    Account Logon → Audit Kerberos Authentication Service → Success and Failure
+    Account Logon → Audit Kerberos Service Ticket Operations → Success and Failure
 ```
 
 ### 3.13 Multi-Host Deployment
@@ -439,12 +452,12 @@ Install the agent on **every Windows host** that is a data source:
 
 | Host | `mode` | Cert CN | Connects to |
 |------|--------|---------|-------------|
-| DC01 | `ad` | `DC01` | `:5615` |
-| DC02 | `ad` | `DC02` | `:5615` |
+| AD01 | `ad` | `AD01` | `:5615` |
+| AD02 | `ad` | `AD02` | `:5615` |
 | DHCP01 | `dhcp` | `DHCP01` | `:5617` |
 | DC03 (also runs DHCP) | `both` | `DC03` | `:5615` + `:5617` |
 
-Each host gets its own client certificate (signed by the same CA). The engine accepts unlimited concurrent TLS connections.
+Give each host its own client certificate and distinct agent name.
 
 Agent health is visible on the TrueID dashboard — the engine stores heartbeat data (hostname, uptime, events sent/dropped, last seen) in the database for each connected agent.
 
@@ -456,7 +469,9 @@ Agent health is visible on the TrueID dashboard — the engine stores heartbeat 
 | `TLS handshake` error | CA mismatch — agent cert not signed by engine's CA | Re-sign agent cert with same `ca.pem` |
 | `EvtSubscribe failed` | Agent not running as Administrator / SYSTEM | Run as admin or install as service (runs as SYSTEM) |
 | Events parsed but `IpAddress` is empty | Local/service logons (LogonType 5) have no IP | Expected behavior — TrueID ignores events without valid IP |
-| `events_dropped > 0` in heartbeat | Buffer overflow — TrueID was unreachable longer than buffer allows | Increase `buffer_size` in `config.toml` |
+| No DHCP events despite a heartbeat | Wrong source, path or access rights | Verify a fresh lease in the configured source and review [file limits](WINDOWS_AGENT.md#select-the-source) |
+| `events_dropped > 0` in heartbeat | Malformed input, missing network address, oversized row or shutdown with pending events | Inspect agent warnings and compare the source log with [agent counters](WINDOWS_AGENT.md#agent-recovery) |
+| Pending stays high with retries | The agent cannot get a matching commit receipt | Check connectivity, server version, schema 0043 and database errors. Keep the agent running while restoring the link. |
 | Service installs but SCM cannot start it | Old build missing service-mode support or wrong `config.toml` path | Rebuild to a revision where `install` registers `--config <path> service`, then uninstall and re-install |
 | No heartbeats on dashboard | Firewall blocking port 5615/5617 | Open TCP ports on firewall between agent and engine |
 
@@ -594,7 +609,7 @@ SpoolDir  %ROOT%\data
 ```json
 {
   "EventTime": "2026-02-07T14:22:05.439877+01:00",
-  "Hostname": "DC01",
+  "Hostname": "AD01",
   "EventID": 4624,
   "SourceName": "Microsoft-Windows-Security-Auditing",
   "TargetUserName": "jan.kowalski",
@@ -659,8 +674,8 @@ Install and configure NXLog on **every Domain Controller**. All DCs can point to
 For centralized collection, you can alternatively use **Windows Event Forwarding (WEF)** to aggregate all Security events on a single Windows Event Collector, and install NXLog only on that collector:
 
 ```
-DC01 ─┐                    ┌───────────────┐
-DC02 ─┤──► WEF Collector ──┤  NXLog CE     ├──► TrueID :5514
+AD01 ─┐                    ┌───────────────┐
+AD02 ─┤──► WEF Collector ──┤  NXLog CE     ├──► TrueID :5514
 DC03 ─┘   (ForwardedEvents)│               │
                             └───────────────┘
 ```
@@ -1048,9 +1063,9 @@ kea-dhcp4: DHCP4_LEASE_ALLOC ... address 10.0.1.42 ... hwaddr 00:1a:2b:3c:4d:5e
 
 ## 9. DHCP — Windows DHCP Server + NXLog
 
-> **Alternative:** The [TrueID Agent](#3-trueid-agent-recommended-for-windows) with `mode = "dhcp"` or `mode = "both"` natively collects Windows DHCP Server events over TLS — no NXLog required.
-
-Windows DHCP Server logs lease events to the Windows Event Log (Microsoft-Windows-DHCP-Server). NXLog forwards these events to TrueID.
+For lease outcomes over mTLS use the [TrueID Agent](#36-configure-the-agent-configtoml)
+in `dhcp` or `both` mode. The NXLog examples below send only grants and
+renewals over UDP. Verify the source on the actual server before use.
 
 ### 9.1 Enable DHCP Audit Logging
 
@@ -1065,17 +1080,20 @@ Or via PowerShell:
 Set-DhcpServerAuditLog -Enable $true
 ```
 
-### 9.2 DHCP Event IDs
+### 9.2 DHCP Audit Codes
 
-| Event ID | Description | TrueID Use |
+| Audit code | Description | NXLog examples |
 |----------|-------------|------------|
 | **10** | A new lease was created | IP + MAC + hostname |
 | **11** | A lease was renewed | IP + MAC + hostname |
-| **12** | A lease was released | (ignored by TrueID) |
+| **12** | A lease was released | Skip |
+| **15** | A lease was denied | Skip |
 
 ### 9.3 NXLog Configuration for Windows DHCP
 
-Add to `C:\Program Files\nxlog\conf\nxlog.conf`:
+Use this example only after confirming the channel name, IDs and XML fields
+on the server. Enabling file auditing does not create matching Event Log IDs.
+Edit `C:\Program Files\nxlog\conf\nxlog.conf`.
 
 ```xml
 ## TrueID — Forward Windows DHCP Server events
@@ -1085,7 +1103,7 @@ Add to `C:\Program Files\nxlog\conf\nxlog.conf`:
     <QueryXML>
         <QueryList>
             <Query Id="0">
-                <Select Path="Microsoft-Windows-DHCP-Server-Events/Operational">
+                <Select Path="Microsoft-Windows-DHCP-Server/Operational">
                     *[System[(EventID=10 or EventID=11)]]
                 </Select>
             </Query>
@@ -1120,8 +1138,8 @@ Windows DHCP Server also writes CSV audit logs to `%systemroot%\system32\dhcp\`.
 <Input dhcp_audit_file>
     Module  im_file
     File    "C:\\Windows\\System32\\dhcp\\DhcpSrvLog-*.log"
-    # Parse CSV: Date,Time,Description,IP Address,Hostname,MAC Address,...
-    Exec    if $raw_event =~ /^(\d+),.*?,(\d+\.\d+\.\d+\.\d+),(.*?),([0-9A-Fa-f]{12,17})/ \
+    # Forward assignments and renewals only.
+    Exec    if $raw_event =~ /^(10|11),.*?,(\d+\.\d+\.\d+\.\d+),(.*?),([0-9A-Fa-f]{12,17})/ \
             { \
                 $raw_event = "DHCPACK on " + $2 + " to " + $4 + " (" + $3 + ")"; \
             } \
@@ -1221,54 +1239,19 @@ For production deployments, TrueID supports **TLS-encrypted syslog** (RFC 5425) 
 
 ### 11.1 Generate Certificates
 
-```bash
-cd certs/
-
-# CA
-openssl req -x509 -newkey rsa:4096 -days 3650 -nodes \
-    -keyout ca-key.pem -out ca.pem \
-    -subj "/CN=TrueID CA"
-
-# Server cert
-openssl req -newkey rsa:4096 -nodes \
-    -keyout server-key.pem -out server.csr \
-    -subj "/CN=trueid-server"
-openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem \
-    -CAcreateserial -out server.pem -days 365
-
-# Client cert (for each agent)
-openssl req -newkey rsa:4096 -nodes \
-    -keyout agent-key.pem -out agent.csr \
-    -subj "/CN=agent-dc01"
-openssl x509 -req -in agent.csr -CA ca.pem -CAkey ca-key.pem \
-    -CAcreateserial -out agent.pem -days 365
-```
+Follow [Generate TLS Certificates](#34-generate-tls-certificates). Match the
+server SAN to the agent's configured target and issue each agent its own key.
 
 ### 11.2 TrueID TLS Configuration
 
-Place cert files in the `certs/` directory and set in `.env`:
-
-```env
-TLS_CA_CERT=./certs/ca.pem
-TLS_SERVER_CERT=./certs/server.pem
-TLS_SERVER_KEY=./certs/server-key.pem
-AD_TLS_BIND=0.0.0.0:5615
-DHCP_TLS_BIND=0.0.0.0:5617
-```
-
-TrueID automatically enables TLS listeners when all three cert files exist.
+Follow [Enable TLS Listeners on the Engine](#35-enable-tls-listeners-on-the-engine)
+for the selected profile. Verify readiness and both agent ports after restart.
 
 ### 11.3 TLS Message Format
 
-TLS listeners expect messages prefixed with `TrueID-Agent:`:
-
-```
-TrueID-Agent: AD_LOGON user=jan.kowalski ip=10.0.1.42 event_id=4624 status=success
-TrueID-Agent: DHCP_LEASE ip=10.0.1.42 mac=00:1a:2b:3c:4d:5e hostname=laptop-jan lease=86400
-TrueID-Agent: HEARTBEAT hostname=DC01 uptime=3600 events_sent=142 events_dropped=0
-```
-
-This format is produced by the **TrueID Agent** (`trueid-agent`), which is a lightweight binary that runs on the source host and handles certificate management, buffering, and heartbeats.
+See [agent wire format](#38-agent-wire-format) for the octet-counted
+`TrueID-Agent: WINDOWS` and `TrueID-Agent: HEARTBEAT` payloads used by
+`net-identity-agent`. Verify receipt using the [Windows procedure](WINDOWS_AGENT.md#check-task-05).
 
 ---
 

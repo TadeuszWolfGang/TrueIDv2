@@ -32,6 +32,10 @@ pub(crate) struct SiemTargetResponse {
     last_forward_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
     events_forwarded: i64,
+    events_pending: i64,
+    events_rejected: i64,
+    queue_limit: i64,
+    failed_attempts: i64,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -150,6 +154,10 @@ fn map_row(row: &sqlx::sqlite::SqliteRow) -> SiemTargetResponse {
         last_forward_at: row.try_get("last_forward_at").ok(),
         last_error: row.try_get("last_error").ok(),
         events_forwarded: row.try_get("events_forwarded").unwrap_or_default(),
+        events_pending: row.try_get("events_pending").unwrap_or_default(),
+        events_rejected: row.try_get("events_rejected").unwrap_or_default(),
+        queue_limit: row.try_get("queue_limit").unwrap_or_default(),
+        failed_attempts: row.try_get("failed_attempts").unwrap_or_default(),
         created_at: row.try_get("created_at").unwrap_or_else(|_| Utc::now()),
         updated_at: row.try_get("updated_at").unwrap_or_else(|_| Utc::now()),
     }
@@ -167,7 +175,7 @@ pub(crate) async fn list_targets(
     let rows = sqlx::query(
         "SELECT id, name, format, transport, host, port, enabled,
                 forward_mappings, forward_conflicts, forward_alerts,
-                last_forward_at, last_error, events_forwarded, created_at, updated_at
+                last_forward_at, last_error, events_forwarded, events_pending, events_rejected, queue_limit, failed_attempts, created_at, updated_at
          FROM siem_targets
          ORDER BY name ASC",
     )
@@ -198,7 +206,7 @@ pub(crate) async fn get_target(
     let row = sqlx::query(
         "SELECT id, name, format, transport, host, port, enabled,
                 forward_mappings, forward_conflicts, forward_alerts,
-                last_forward_at, last_error, events_forwarded, created_at, updated_at
+                last_forward_at, last_error, events_forwarded, events_pending, events_rejected, queue_limit, failed_attempts, created_at, updated_at
          FROM siem_targets
          WHERE id = ?",
     )

@@ -10,10 +10,13 @@ use super::decode_xml_reference;
 #[derive(Debug, Clone)]
 pub struct DhcpEvent {
     pub event_id: u32,
+    pub record_id: Option<u64>,
+    pub source_time: Option<chrono::DateTime<chrono::Utc>>,
     pub ip: String,
     pub mac: String,
     pub hostname: String,
     pub lease_duration: u32,
+    pub status: Option<String>,
 }
 
 /// Parses a Windows DHCP Server event XML into a `DhcpEvent`.
@@ -32,6 +35,9 @@ pub fn parse_dhcp_xml(xml: &str) -> Result<DhcpEvent> {
     let mut hostname: Option<String> = None;
     let mut lease_duration: Option<u32> = None;
 
+    let mut status = None;
+    let mut source_time = None;
+    let mut record_id = None;
     let mut in_system = false;
     let mut in_event_data = false;
     let mut current_data_name: Option<String> = None;
@@ -42,10 +48,24 @@ pub fn parse_dhcp_xml(xml: &str) -> Result<DhcpEvent> {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(ref e) | Event::Start(ref e))
+                if in_system && e.name().as_ref() == "TimeCreated" =>
+            {
+                for attr in e.attributes() {
+                    let attr = attr?;
+                    if attr.key.as_ref() == "SystemTime" {
+                        let ts = attr.normalized_value(XmlVersion::Implicit1_0)?;
+                        source_time = Some(chrono::DateTime::parse_from_rfc3339(&ts)?.to_utc());
+                    }
+                }
+            }
             Ok(Event::Start(ref e)) => {
                 let name = e.name().as_ref().to_string();
                 match name.as_str() {
                     "System" => in_system = true,
+                    "EventRecordID" if in_system => {
+                        record_id = Some(reader.read_text(e.name())?.trim().parse()?);
+                    }
                     "EventID" if in_system => {
                         capture_event_id = true;
                         event_id_text.clear();
@@ -84,6 +104,7 @@ pub fn parse_dhcp_xml(xml: &str) -> Result<DhcpEvent> {
                         if let Some(name) = current_data_name.take() {
                             let text = current_data_value.trim().to_string();
                             match name.as_str() {
+                                "Status" => status = Some(text),
                                 "IPAddress" | "IP Address" => ip = Some(text),
                                 "MACAddress" | "MAC Address" => mac = Some(text),
                                 "HostName" | "Host Name" => hostname = Some(text),
@@ -132,6 +153,9 @@ pub fn parse_dhcp_xml(xml: &str) -> Result<DhcpEvent> {
     }
 
     Ok(DhcpEvent {
+        status,
+        record_id,
+        source_time,
         event_id: event_id.ok_or_else(|| anyhow!("missing EventID"))?,
         ip: ip.unwrap_or_default(),
         mac: mac.unwrap_or_default(),

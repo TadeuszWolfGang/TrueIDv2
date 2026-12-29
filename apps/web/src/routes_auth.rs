@@ -179,6 +179,14 @@ pub async fn login(
         .await
     {
         AuthResult::Success(u) => u,
+        AuthResult::Busy => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                error::SERVICE_UNAVAILABLE,
+                "Password verification temporarily unavailable",
+            )
+            .with_request_id(&rid))
+        }
         AuthResult::InvalidCredentials => {
             helpers::audit_system(
                 db,
@@ -297,9 +305,11 @@ pub async fn login(
 
     helpers::audit_principal(
         db,
-        Some(user.id),
-        &user.username,
-        "user",
+        helpers::AuditPrincipal {
+            user_id: Some(user.id),
+            username: &user.username,
+            principal_type: "user",
+        },
         "login_success",
         None,
         None,
@@ -354,9 +364,7 @@ pub async fn logout(
 
     helpers::audit_principal(
         db,
-        Some(auth.user_id),
-        &auth.username,
-        &auth.principal_type,
+        (&auth).into(),
         "logout",
         None,
         None,
@@ -395,9 +403,7 @@ pub async fn logout_all(
     let details = format!("{{\"sessions_revoked\":{count}}}");
     helpers::audit_principal(
         db,
-        Some(auth.user_id),
-        &auth.username,
-        &auth.principal_type,
+        (&auth).into(),
         "logout_all",
         None,
         Some(&details),
@@ -708,9 +714,7 @@ pub async fn change_password(
     let target_id = format!("user:{}", auth.user_id);
     helpers::audit_principal(
         db,
-        Some(auth.user_id),
-        &auth.username,
-        &auth.principal_type,
+        (&auth).into(),
         "password_changed",
         Some(&target_id),
         None,
@@ -828,9 +832,7 @@ pub async fn revoke_session(
     let target_id = format!("session:{session_id}");
     helpers::audit_principal(
         db,
-        Some(auth.user_id),
-        &auth.username,
-        &auth.principal_type,
+        (&auth).into(),
         "session_revoked",
         Some(&target_id),
         None,

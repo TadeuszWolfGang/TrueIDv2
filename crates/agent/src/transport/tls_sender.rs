@@ -1,154 +1,182 @@
-//! Persistent TCP+TLS sender with exponential-backoff reconnect.
-
-use crate::transport::buffer::RingBuffer;
+//! FIFO transport. Keep the current frame across connection and partial-write errors.
+use super::buffer::Frame;
+pub use super::buffer::SenderStats;
+use crate::spool::Spool;
 use anyhow::{Context, Result};
 use rustls::pki_types::ServerName;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
-use tokio::sync::mpsc;
-use tokio_rustls::client::TlsStream;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    sync::mpsc,
+    time::{sleep, timeout},
+};
 use tokio_rustls::TlsConnector;
-use tracing::{info, warn};
+use tracing::warn;
 
-/// Counters shared with the heartbeat task.
-pub struct SenderStats {
-    pub events_sent: AtomicU64,
-    pub events_dropped: AtomicU64,
-}
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(test))]
+const ACK_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const ACK_TIMEOUT: Duration = Duration::from_millis(100);
 
-impl SenderStats {
-    /// Creates zeroed counters.
-    pub fn new() -> Self {
-        Self {
-            events_sent: AtomicU64::new(0),
-            events_dropped: AtomicU64::new(0),
-        }
+async fn transmit(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    frame: &Frame,
+    limit: Duration,
+) -> Result<()> {
+    timeout(limit, async {
+        stream.write_all(&frame.bytes).await?;
+        stream.flush().await
+    })
+    .await
+    .context("TLS write timed out")??;
+    if let Some(id) = frame.delivery_id() {
+        let mut reply = [0; trueid_agent_wire::ACK_LEN];
+        timeout(ACK_TIMEOUT, stream.read_exact(&mut reply))
+            .await
+            .context("engine commit receipt timed out")??;
+        anyhow::ensure!(
+            reply == trueid_agent_wire::acknowledgement(id).as_bytes(),
+            "unexpected engine receipt"
+        );
     }
+    Ok(())
 }
 
-impl Default for SenderStats {
-    /// Creates default zeroed counters.
-    ///
-    /// Parameters: none.
-    /// Returns: `SenderStats` initialized with zero values.
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Runs the sender loop: reads framed messages from `rx`, sends over TLS,
-/// buffers on failure, reconnects with exponential backoff.
-///
-/// Parameters: `connector` - TLS connector, `server` - target host,
-/// `port` - target port, `rx` - incoming framed messages,
-/// `buffer_cap` - ring buffer capacity, `stats` - shared counters,
-/// `initial_backoff_secs` - starting reconnect delay.
 pub async fn run_sender(
     connector: TlsConnector,
     server: String,
     port: u16,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-    buffer_cap: usize,
-    stats: &SenderStats,
+    mut rx: mpsc::Receiver<Frame>,
     initial_backoff_secs: u64,
-) {
-    let mut buffer = RingBuffer::new(buffer_cap);
-    let mut stream: Option<TlsStream<TcpStream>> = None;
-    let mut backoff = Duration::from_secs(initial_backoff_secs);
-    let max_backoff = Duration::from_secs(60);
-    let server_name: ServerName<'static> = ServerName::try_from(server.clone())
-        .unwrap_or_else(|_| ServerName::try_from("localhost".to_string()).unwrap());
-
-    loop {
-        // Ensure we have a connection.
-        if stream.is_none() {
-            match connect(&connector, &server, port, server_name.clone()).await {
-                Ok(s) => {
-                    info!(server = %server, port, "TLS connection established");
-                    stream = Some(s);
-                    backoff = Duration::from_secs(initial_backoff_secs);
-                    // Flush buffer.
-                    flush_buffer(&mut buffer, stream.as_mut().unwrap(), stats).await;
+    spool: Option<Spool>,
+) -> Result<()> {
+    let Ok(name) = ServerName::try_from(server.clone()) else {
+        anyhow::bail!("Invalid TLS server name");
+    };
+    let mut stream = None;
+    let initial = Duration::from_secs(initial_backoff_secs.clamp(1, 60));
+    let mut backoff = initial;
+    while let Some(frame) = rx.recv().await {
+        loop {
+            let result: Result<()> = async {
+                if stream.is_none() {
+                    stream = Some(
+                        timeout(CONNECT_TIMEOUT, async {
+                            let socket = TcpStream::connect((server.as_str(), port)).await?;
+                            socket.set_nodelay(true)?;
+                            connector.connect(name.clone(), socket).await
+                        })
+                        .await
+                        .context("TLS connection timed out")??,
+                    );
                 }
-                Err(err) => {
-                    warn!(error = %err, backoff_secs = backoff.as_secs(), "TLS connect failed, retrying");
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(max_backoff);
-                    continue;
+                transmit(stream.as_mut().expect("connected"), &frame, WRITE_TIMEOUT).await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    if let (Some(store), Some(id)) = (&spool, frame.delivery_id()) {
+                        // Do not advance to the next item if the local commit
+                        // fails. Reopening the queue can safely replay this ID.
+                        store
+                            .confirm(id)
+                            .await
+                            .context("persisting engine receipt")?;
+                    }
+                    frame.written();
+                    backoff = initial;
+                    break;
+                }
+                Err(error) => {
+                    stream = None;
+                    frame.retry();
+                    warn!(%error,?backoff,"Reconnecting, keeping the complete pending frame");
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
                 }
             }
-        }
-
-        // Wait for the next message.
-        let Some(data) = rx.recv().await else {
-            // Channel closed — graceful shutdown.
-            if let Some(mut s) = stream.take() {
-                flush_buffer(&mut buffer, &mut s, stats).await;
-                let _ = s.shutdown().await;
-            }
-            return;
-        };
-
-        // Try to send.
-        if let Some(ref mut s) = stream {
-            if let Err(err) = s.write_all(&data).await {
-                warn!(error = %err, "TLS write failed, buffering");
-                buffer.push(data);
-                stats
-                    .events_dropped
-                    .store(buffer.dropped(), Ordering::Relaxed);
-                stream = None; // Force reconnect on next iteration.
-            } else {
-                stats.events_sent.fetch_add(1, Ordering::Relaxed);
-            }
-        } else {
-            buffer.push(data);
         }
     }
-}
-
-/// Establishes a new TCP+TLS connection.
-///
-/// Parameters: `connector` - TLS config, `server` - host, `port` - port,
-/// `name` - SNI server name.
-/// Returns: connected TLS stream or an error.
-async fn connect(
-    connector: &TlsConnector,
-    server: &str,
-    port: u16,
-    name: ServerName<'static>,
-) -> Result<TlsStream<TcpStream>> {
-    let addr = format!("{}:{}", server, port);
-    let tcp = TcpStream::connect(&addr)
-        .await
-        .with_context(|| format!("TCP connect to {}", addr))?;
-    let tls = connector
-        .connect(name, tcp)
-        .await
-        .context("TLS handshake")?;
-    Ok(tls)
-}
-
-/// Flushes all buffered messages over an active TLS stream.
-///
-/// Parameters: `buffer` - ring buffer to drain, `stream` - TLS stream,
-/// `stats` - shared counters.
-async fn flush_buffer(
-    buffer: &mut RingBuffer,
-    stream: &mut TlsStream<TcpStream>,
-    stats: &SenderStats,
-) {
-    if buffer.is_empty() {
-        return;
+    if let Some(mut stream) = stream {
+        // Drain peer TLS control records before closing the TCP socket. An
+        // unread session ticket can otherwise cause a reset on a normal stop.
+        let _ = timeout(WRITE_TIMEOUT, async {
+            stream.shutdown().await?;
+            let mut end = [0u8; 1];
+            stream.read(&mut end).await
+        })
+        .await;
     }
-    info!(count = buffer.len(), "Flushing buffered messages");
-    for data in buffer.drain() {
-        if let Err(err) = stream.write_all(&data).await {
-            warn!(error = %err, "Flush write failed, dropping remaining");
-            return;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::buffer::PendingDelivery;
+    use std::sync::Arc;
+    use tokio::io::duplex;
+
+    fn pending(stats: &Arc<SenderStats>) -> Frame {
+        Frame::observation(
+            PendingDelivery {
+                bytes: b"one event".to_vec(),
+                id: "0123456789abcdef0123456789abcdef".into(),
+            },
+            stats.try_admit().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_exact_commit_receipt_releases_current_frame() {
+        let stats = Arc::new(SenderStats::new(1));
+        let frame = pending(&stats);
+        let id = frame.delivery_id().unwrap();
+        let reply = trueid_agent_wire::acknowledgement(id);
+        for bad in ["", "ACK 0123", "ACK 00000000000000000000000000000000\n"] {
+            let (mut client, mut receiver) = duplex(128);
+            receiver.write_all(bad.as_bytes()).await.unwrap();
+            receiver.shutdown().await.unwrap();
+            assert!(transmit(&mut client, &frame, WRITE_TIMEOUT).await.is_err());
+            frame.retry();
+            let mut data = [0; 9];
+            receiver.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"one event");
+            assert!(stats.try_admit().is_none());
         }
-        stats.events_sent.fetch_add(1, Ordering::Relaxed);
+        let (mut client, mut receiver) = duplex(128);
+        receiver.write_all(reply.as_bytes()).await.unwrap();
+        transmit(&mut client, &frame, WRITE_TIMEOUT).await.unwrap();
+        frame.written();
+        let c = stats.snapshot();
+        assert_eq!(
+            (c.received, c.pending, c.sent, c.dropped, c.retries),
+            (1, 0, 1, 0, 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn write_stall_and_missing_ack_keep_ticket_pending() {
+        let stats = Arc::new(SenderStats::new(2));
+        let frame = pending(&stats);
+        let tail = pending(&stats);
+        for capacity in [1, 128] {
+            let (mut client, _stalled) = duplex(capacity);
+            assert!(transmit(&mut client, &frame, Duration::from_millis(20))
+                .await
+                .is_err());
+            frame.retry();
+        }
+        assert_eq!(stats.snapshot().pending, 2);
+        let (mut client, _receiver) = duplex(128);
+        transmit(&mut client, &Frame::heartbeat(vec![1]), WRITE_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(stats.snapshot().sent, 0);
+        drop((frame, tail));
+        assert_eq!(stats.snapshot().dropped, 2);
     }
 }

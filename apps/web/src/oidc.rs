@@ -268,13 +268,12 @@ pub async fn load_oidc_config(db: &Db) -> Result<OidcConfig> {
     .await
     .context("failed to read oidc config")?;
     let secret_enc: String = row.try_get("client_secret_enc").unwrap_or_default();
-    let client_secret = if secret_enc.is_empty() {
-        String::new()
+    let client_secret = if secret_enc.starts_with("enc:") {
+        db.decrypt_config_value(&secret_enc)
+            .context("OIDC configuration unavailable")?
     } else {
-        match db.decrypt_config_value(&secret_enc) {
-            Ok(value) => value,
-            Err(_) => secret_enc.clone(),
-        }
+        // Preserve the existing legacy plaintext path. Never send ciphertext as a secret.
+        secret_enc
     };
     Ok(OidcConfig {
         enabled: row.try_get::<bool, _>("enabled").unwrap_or(false),
@@ -385,6 +384,23 @@ mod tests {
     use jsonwebtoken::{encode, errors::ErrorKind, jwk::Jwk, Algorithm, EncodingKey, Header};
     use serde_json::{json, Value};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn encrypted_client_secret_requires_the_original_key() {
+        let db = trueid_common::db::init_db_with_key("sqlite::memory:", Some([13; 32]))
+            .await
+            .unwrap();
+        let encrypted = db.encrypt_config_value("fixture").unwrap();
+        sqlx::query("UPDATE oidc_config SET client_secret_enc = ?")
+            .bind(&encrypted)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let loaded = super::load_oidc_config(&db).await.unwrap();
+        assert_eq!(loaded.client_secret, "fixture");
+        let wrong = super::Db::new(db.pool().clone(), None, Some([17; 32]));
+        assert!(super::load_oidc_config(&wrong).await.is_err());
+    }
 
     #[test]
     fn issuer_must_be_https_in_production() {

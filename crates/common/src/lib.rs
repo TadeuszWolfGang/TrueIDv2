@@ -1,10 +1,12 @@
 //! Shared types, database access, and helpers for TrueID.
 
+pub use trueid_agent_wire as windows;
 pub mod app_config;
 pub mod auth_provider;
 pub mod db;
 pub mod db_analytics;
 pub mod db_auth;
+pub mod intake;
 pub mod live_event;
 pub mod model;
 pub mod notification;

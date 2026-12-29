@@ -1,0 +1,16 @@
+[Unit]
+Description=TrueID installation and configuration check
+
+[Service]
+Type=oneshot
+User=trueid
+Group=trueid
+WorkingDirectory=/opt/trueid
+EnvironmentFile=/opt/trueid/.env
+UMask=0077
+ExecStart=/opt/trueid/current/scripts/check-systemd.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/trueid/data
+PrivateTmp=yes

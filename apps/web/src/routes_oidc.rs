@@ -307,8 +307,8 @@ pub async fn callback(
     db.create_session(
         user.id,
         &refresh_hash,
-        Some(session_ip.as_str()),
         session_ua.as_deref(),
+        Some(session_ip.as_str()),
         expires_at,
     )
     .await

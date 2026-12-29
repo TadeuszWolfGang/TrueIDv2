@@ -17,10 +17,13 @@ mod ldap_sync;
 mod live_bus;
 mod metrics;
 mod notifications;
+mod publication;
+mod readiness;
 mod report_generator;
 mod report_scheduler;
 mod retention;
 mod scheduler;
+mod shutdown;
 mod siem_forwarder;
 mod snmp_poller;
 mod subnet_discovery;
@@ -38,17 +41,17 @@ use net_identity_adapter_ad_logs::AdLogsAdapter;
 use net_identity_adapter_dhcp_logs::DhcpLogsAdapter;
 use net_identity_adapter_radius::RadiusAdapter;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::{Mutex, RwLock};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use trueid_common::db::Db;
+use trueid_common::db::{Db, MappingDecision};
+use trueid_common::intake::{EventSender, Intake, NetworkEvent};
 use trueid_common::live_event::LiveEvent;
 use trueid_common::model::{AdapterStatus, IdentityEvent, SourceType};
 use trueid_common::{env_or_default, parse_socket_addr};
@@ -93,10 +96,6 @@ struct EventLoopCtx {
     adapter_stats: Arc<RwLock<Vec<AdapterStatus>>>,
     subnet_cache: Arc<RwLock<Vec<subnets::SubnetEntry>>>,
     fingerprint_db: Arc<RwLock<fingerprints::FingerprintDb>>,
-    alert_rules: Arc<RwLock<Vec<alerts::AlertRule>>>,
-    http_client: reqwest::Client,
-    siem_sender: Sender<siem_forwarder::SiemEvent>,
-    notification_dispatcher: Arc<notifications::NotificationDispatcher>,
     geo_resolver: Arc<geo_resolver::GeoResolver>,
     subnet_discovery: Arc<subnet_discovery::SubnetDiscovery>,
 }
@@ -105,37 +104,16 @@ fn is_tls_agent_event(event: &IdentityEvent) -> bool {
     event.raw_data.contains("TrueID-Agent:")
 }
 
-fn publish_alert_side_effects(
-    firing: &alerts::AlertFiring,
-    siem_sender: &Sender<siem_forwarder::SiemEvent>,
-) {
-    let _ = siem_sender.try_send(siem_forwarder::SiemEvent::Alert {
-        rule_name: firing.rule_name.clone(),
-        severity: firing.severity.clone(),
-        ip: firing.ip.clone(),
-        user: firing.user_name.clone(),
-        message: firing.details.clone(),
-        timestamp: Utc::now(),
-    });
-    live_bus::send(LiveEvent::AlertFired {
-        rule_name: firing.rule_name.clone(),
-        rule_type: firing.rule_type.clone(),
-        severity: firing.severity.clone(),
-        ip: firing.ip.clone(),
-        user: firing.user_name.clone(),
-        fired_at: Utc::now(),
-    });
-}
-
-fn spawn_alert_delivery(
-    db: Arc<Db>,
-    http_client: reqwest::Client,
-    notification_dispatcher: Arc<notifications::NotificationDispatcher>,
-    firing: alerts::AlertFiring,
-) {
-    tokio::spawn(async move {
-        alerts::fire_alert(&db, &http_client, &notification_dispatcher, &firing).await;
-    });
+fn adapter_name(source: SourceType) -> &'static str {
+    match source {
+        SourceType::Radius => "RADIUS",
+        SourceType::AdLog => "AD Syslog",
+        SourceType::DhcpLease => "DHCP Syslog",
+        SourceType::VpnAnyConnect | SourceType::VpnGlobalProtect | SourceType::VpnFortinet => {
+            "VPN Syslog"
+        }
+        SourceType::Manual => "Manual",
+    }
 }
 
 /// Runs the event processing loop, persisting each event to the database.
@@ -144,21 +122,27 @@ fn spawn_alert_delivery(
 ///
 /// Parameters: `receiver` - incoming event channel, `ctx` - shared loop context.
 /// Returns: `Ok(())` when the channel closes.
-async fn run_event_loop(mut receiver: Receiver<IdentityEvent>, ctx: EventLoopCtx) -> Result<()> {
+async fn run_event_loop(
+    mut receiver: Receiver<NetworkEvent>,
+    ctx: EventLoopCtx,
+    intake: Arc<Intake>,
+) -> Result<()> {
     let EventLoopCtx {
         db,
         vendors,
         adapter_stats,
         subnet_cache,
         fingerprint_db,
-        alert_rules,
-        http_client,
-        siem_sender,
-        notification_dispatcher,
         geo_resolver,
         subnet_discovery,
     } = ctx;
-    while let Some(event) = receiver.recv().await {
+    while let Some(NetworkEvent {
+        event,
+        windows,
+        receipt,
+    }) = receiver.recv().await
+    {
+        intake.started();
         let ip_str = event.ip.to_string();
         let dhcp_options55 = if matches!(event.source, SourceType::DhcpLease) {
             tls_parsers::extract_field_value(&event.raw_data, "options55")
@@ -184,16 +168,8 @@ async fn run_event_loop(mut receiver: Receiver<IdentityEvent>, ctx: EventLoopCtx
         );
 
         // Update adapter stats counter.
-        let source_name = match event.source {
-            trueid_common::model::SourceType::Radius => "RADIUS",
-            trueid_common::model::SourceType::AdLog => "AD Syslog",
-            trueid_common::model::SourceType::DhcpLease => "DHCP Syslog",
-            trueid_common::model::SourceType::VpnAnyConnect
-            | trueid_common::model::SourceType::VpnGlobalProtect
-            | trueid_common::model::SourceType::VpnFortinet => "VPN Syslog",
-            trueid_common::model::SourceType::Manual => "Manual",
-        };
-        if !is_tls_agent_event(&event) {
+        let source_name = adapter_name(event.source);
+        if receipt.is_none() && !is_tls_agent_event(&event) {
             let mut stats = adapter_stats.write().await;
             if let Some(a) = stats.iter_mut().find(|a| a.name == source_name) {
                 a.events_total += 1;
@@ -202,79 +178,26 @@ async fn run_event_loop(mut receiver: Receiver<IdentityEvent>, ctx: EventLoopCtx
             }
         }
 
-        let detected_conflicts = match conflicts::detect_conflicts(db.pool(), &event).await {
-            Ok(detected) => {
-                for c in &detected {
-                    warn!(
-                        conflict_type = %c.conflict_type,
-                        severity = %c.severity,
-                        ip = ?c.ip,
-                        user_old = ?c.user_old,
-                        user_new = ?c.user_new,
-                        "Conflict detected"
-                    );
-                    let _ = siem_sender.try_send(siem_forwarder::SiemEvent::Conflict {
-                        ip: c.ip.clone(),
-                        user_old: c.user_old.clone(),
-                        user_new: c.user_new.clone(),
-                        conflict_type: c.conflict_type.clone(),
-                        severity: c.severity.clone(),
-                        timestamp: Utc::now(),
-                    });
-                    live_bus::send(LiveEvent::ConflictDetected {
-                        id: c.id,
-                        conflict_type: c.conflict_type.clone(),
-                        severity: c.severity.clone(),
-                        ip: c.ip.clone(),
-                        user_old: c.user_old.clone(),
-                        user_new: c.user_new.clone(),
-                        detected_at: c.detected_at,
-                    });
-                }
-                detected
-            }
+        let mapping_ip = event.ip;
+        let result = publication::ingest_observation(
+            &db,
+            &event,
+            vendor.as_deref(),
+            None,
+            windows.as_deref(),
+            receipt,
+        )
+        .await;
+        intake.finished(result.is_ok());
+        match result {
+            Ok(MappingDecision::HistoryOnly) => continue,
+            Ok(_) => {}
             Err(err) => {
-                warn!(
-                    error = %err,
-                    ip = %ip_str,
-                    "Conflict detection failed — continuing with upsert"
-                );
-                Vec::new()
-            }
-        };
-
-        {
-            let rules = alert_rules.read().await;
-            let firings =
-                alerts::evaluate_event(db.pool(), &event, &detected_conflicts, &rules).await;
-            for firing in firings {
-                publish_alert_side_effects(&firing, &siem_sender);
-                spawn_alert_delivery(
-                    db.clone(),
-                    http_client.clone(),
-                    notification_dispatcher.clone(),
-                    firing,
-                );
+                warn!(error=%err,"Identity transaction failed");
+                continue;
             }
         }
-
-        let siem_mapping_event = siem_forwarder::SiemEvent::Mapping {
-            ip: ip_str.clone(),
-            user: event.user.clone(),
-            mac: event.mac.clone(),
-            source: source_name.to_string(),
-            vendor: vendor.clone(),
-            device_type: None,
-            confidence: event.confidence_score,
-            timestamp: event.timestamp,
-        };
-        let mapping_user = event.user.clone();
-        let mapping_mac = event.mac.clone();
-        let mapping_timestamp = event.timestamp;
-        let mapping_source = source_name.to_string();
-        let mapping_ip = event.ip;
-        if let Err(err) = db.upsert_mapping(event, vendor.as_deref()).await {
-            warn!(error = %err, "Failed to upsert mapping");
+        if windows.is_some_and(|w| w.outcome() != trueid_common::windows::Outcome::Success) {
             continue;
         }
         if let Some(geo) = geo_resolver.resolve(&mapping_ip).await {
@@ -286,15 +209,6 @@ async fn run_event_loop(mut receiver: Receiver<IdentityEvent>, ctx: EventLoopCtx
                 .await;
         }
         subnet_discovery.observe_ip(&mapping_ip).await;
-        live_bus::send(LiveEvent::MappingUpdate {
-            ip: ip_str.clone(),
-            user: mapping_user,
-            mac: mapping_mac,
-            source: mapping_source,
-            timestamp: mapping_timestamp,
-        });
-        let _ = siem_sender.try_send(siem_mapping_event);
-
         {
             let subnets = subnet_cache.read().await;
             if let Err(e) = subnets::tag_subnet(db.pool(), &ip_str, &subnets).await {
@@ -324,50 +238,6 @@ async fn run_event_loop(mut receiver: Receiver<IdentityEvent>, ctx: EventLoopCtx
         }
     }
     Ok(())
-}
-
-/// Spawns the RADIUS adapter task.
-///
-/// Parameters: `bind_addr` - UDP bind address, `secret` - shared secret,
-/// `sender` - event channel.
-fn spawn_radius_adapter(
-    bind_addr: SocketAddr,
-    secret: &[u8],
-    sender: Sender<IdentityEvent>,
-) -> JoinHandle<()> {
-    let adapter = RadiusAdapter::new(bind_addr, secret, sender);
-    info!(%bind_addr, "Starting RADIUS adapter");
-    tokio::spawn(async move {
-        if let Err(err) = adapter.run().await {
-            warn!(error = %err, "RADIUS adapter stopped");
-        }
-    })
-}
-
-/// Spawns the AD syslog adapter task.
-///
-/// Parameters: `bind_addr` - UDP/TCP bind address, `sender` - event channel.
-fn spawn_ad_logs_adapter(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> JoinHandle<()> {
-    let adapter = AdLogsAdapter::new(bind_addr, sender);
-    info!(%bind_addr, "Starting AD syslog adapter");
-    tokio::spawn(async move {
-        if let Err(err) = adapter.run().await {
-            warn!(error = %err, "AD syslog adapter stopped");
-        }
-    })
-}
-
-/// Spawns the DHCP syslog adapter task.
-///
-/// Parameters: `bind_addr` - UDP bind address, `sender` - event channel.
-fn spawn_dhcp_logs_adapter(bind_addr: SocketAddr, sender: Sender<IdentityEvent>) -> JoinHandle<()> {
-    let adapter = DhcpLogsAdapter::new(bind_addr, sender);
-    info!(%bind_addr, "Starting DHCP syslog adapter");
-    tokio::spawn(async move {
-        if let Err(err) = adapter.run().await {
-            warn!(error = %err, "DHCP adapter stopped");
-        }
-    })
 }
 
 /// Periodically deactivates mappings not seen within the TTL.
@@ -400,7 +270,7 @@ fn start_janitor(db: Arc<Db>) {
     });
 }
 
-/// Starts all adapters, admin HTTP, processes events and waits for Ctrl+C.
+/// Run the supervised adapters until SIGTERM or Ctrl+C.
 #[tokio::main]
 async fn main() -> Result<()> {
     let start_time = std::time::Instant::now();
@@ -409,8 +279,10 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
     // rustls 0.23 requires an explicit process-wide crypto provider selection
     // when auto-detection is not available from enabled crate features.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    let signals = shutdown::Signals::install()?;
+    let drain_timeout = shutdown::drain_timeout()?;
     let db_url = match std::env::var("DATABASE_URL") {
         Ok(v) => v,
         Err(_) => {
@@ -503,6 +375,17 @@ async fn main() -> Result<()> {
         && Path::new(&tls_cert).exists()
         && Path::new(&tls_key).exists();
 
+    let tls_required = tls_files_exist
+        || [
+            "TLS_CA_CERT",
+            "TLS_SERVER_CERT",
+            "TLS_SERVER_KEY",
+            "AD_TLS_BIND",
+            "DHCP_TLS_BIND",
+        ]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()));
+
     // Adapter stats (shared with admin API).
     let adapter_stats = Arc::new(RwLock::new(adapter_status::build_initial_adapter_stats(
         &radius_bind_str,
@@ -536,6 +419,11 @@ async fn main() -> Result<()> {
     let dev_mode = std::env::var("TRUEID_DEV_MODE")
         .map(|v| v == "true")
         .unwrap_or(false);
+    if !dev_mode && db.encryption_key_present().is_none() {
+        error!(
+            "Engine not ready: provide a valid CONFIG_ENCRYPTION_KEY or CONFIG_ENCRYPTION_KEY_FILE"
+        );
+    }
     let service_token = std::env::var("ENGINE_SERVICE_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
@@ -561,43 +449,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    let admin_state = EngineAdminState {
-        db: db.clone(),
-        vendors: vendors.clone(),
-        adapter_stats: adapter_stats.clone(),
-        runtime_env,
-        service_token,
-        start_time,
-        live_tx: live_tx.clone(),
-    };
-    let admin_router: Router = admin_api::admin_router(admin_state);
-    info!(%admin_addr, "Starting admin HTTP API");
-    let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
-    tokio::spawn(async move {
-        if let Err(err) = axum::serve(admin_listener, admin_router).await {
-            warn!(error = %err, "Admin HTTP server stopped");
-        }
-    });
-
-    // Alert rule cache loaded at startup and refreshed in background.
-    let alert_rules: Arc<RwLock<Vec<alerts::AlertRule>>> = Arc::new(RwLock::new(
-        alerts::load_rules(db.pool()).await.unwrap_or_default(),
-    ));
-    {
-        let reload_db = db.clone();
-        let reload_rules = alert_rules.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                match alerts::load_rules(reload_db.pool()).await {
-                    Ok(rules) => *reload_rules.write().await = rules,
-                    Err(err) => warn!(error = %err, "Failed to reload alert rules"),
-                }
-            }
-        });
-    }
-
     // Subnet cache loaded at startup and refreshed in background.
     let subnet_cache: Arc<RwLock<Vec<subnets::SubnetEntry>>> = Arc::new(RwLock::new(
         subnets::load_subnets(db.pool()).await.unwrap_or_default(),
@@ -620,23 +471,21 @@ async fn main() -> Result<()> {
         });
     }
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("Failed to build HTTP client");
-    let (siem_sender, siem_receiver) = siem_forwarder::create_siem_channel();
-    let notification_dispatcher = Arc::new(notifications::NotificationDispatcher::new(
-        db.clone(),
-        http_client.clone(),
-    ));
-    let source_down_state: Arc<Mutex<HashMap<i64, alerts::SourceDownRuleState>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let siem_forwarder_handle = {
-        let siem_pool = db.pool().clone();
-        tokio::spawn(async move {
-            siem_forwarder::run_siem_forwarder(siem_receiver, siem_pool).await;
-        })
-    };
+    // SSE can keep up with local commits even while a remote channel is slow.
+    let mut workers = JoinSet::<Result<()>>::new();
+    let mut health = Vec::new();
+    for queue in [
+        publication::Queue::Live,
+        publication::Queue::Notifications,
+        publication::Queue::Siem,
+    ] {
+        let worker = publication::Worker::new(db.clone(), live_tx.clone())?;
+        health.push(workers.spawn(async move {
+            worker.run(queue).await;
+            Ok(())
+        }));
+    }
+    let source_down_state = Arc::new(Mutex::new(HashMap::new()));
 
     let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
     let event_db = db.clone();
@@ -644,39 +493,39 @@ async fn main() -> Result<()> {
     let event_adapter_stats = adapter_stats.clone();
     let event_subnet_cache = subnet_cache.clone();
     let event_fingerprint_db = fingerprint_db.clone();
-    let event_alert_rules = alert_rules.clone();
-    let event_http_client = http_client.clone();
-    let event_siem_sender = siem_sender.clone();
     let event_ctx = EventLoopCtx {
         db: event_db,
         vendors: event_vendors,
         adapter_stats: event_adapter_stats,
         subnet_cache: event_subnet_cache,
         fingerprint_db: event_fingerprint_db,
-        alert_rules: event_alert_rules,
-        http_client: event_http_client,
-        siem_sender: event_siem_sender,
-        notification_dispatcher: notification_dispatcher.clone(),
         geo_resolver: geo_resolver.clone(),
         subnet_discovery: subnet_discovery.clone(),
     };
-    let event_loop_handle = tokio::spawn(async move {
-        if let Err(err) = run_event_loop(receiver, event_ctx).await {
-            warn!(error = %err, "Event loop stopped");
-        }
+    let intake = Arc::<Intake>::default();
+    health.push(workers.spawn(run_event_loop(receiver, event_ctx, intake.clone())));
+    let mut readiness = readiness::Readiness::new(tls_required, health, intake.clone());
+    let sender = EventSender::engine(sender, intake.clone());
+    let radius_sender = sender.clone();
+    readiness.listen("RADIUS", move |bound| {
+        let adapter =
+            RadiusAdapter::new(radius_addr, radius_secret.as_bytes(), radius_sender.clone());
+        async move { adapter.run_with_ready(bound).await }
     });
-
-    let radius_handle = spawn_radius_adapter(radius_addr, radius_secret.as_bytes(), sender.clone());
-    let ad_handle = spawn_ad_logs_adapter(ad_syslog_addr, sender.clone());
-    let dhcp_handle = spawn_dhcp_logs_adapter(dhcp_syslog_addr, sender.clone());
-    let vpn_handle = {
-        let vpn_sender = sender.clone();
-        tokio::spawn(async move {
-            if let Err(e) = vpn_adapters::run_vpn_listener(vpn_syslog_addr, vpn_sender).await {
-                warn!(error = %e, "VPN syslog adapter stopped");
-            }
-        })
-    };
+    let ad_sender = sender.clone();
+    readiness.listen("AD Syslog", move |bound| {
+        let adapter = AdLogsAdapter::new(ad_syslog_addr, ad_sender.clone());
+        async move { adapter.run_with_ready(bound).await }
+    });
+    let dhcp_sender = sender.clone();
+    readiness.listen("DHCP Syslog", move |bound| {
+        let adapter = DhcpLogsAdapter::new(dhcp_syslog_addr, dhcp_sender.clone());
+        async move { adapter.run_with_ready(bound).await }
+    });
+    let vpn_sender = sender.clone();
+    readiness.listen("VPN Syslog", move |bound| {
+        vpn_adapters::run_vpn_listener(vpn_syslog_addr, vpn_sender.clone(), bound)
+    });
     start_janitor(db.clone());
     dns_resolver::start_dns_resolver(db.clone());
     snmp_poller::start_snmp_poller(db.clone());
@@ -698,7 +547,14 @@ async fn main() -> Result<()> {
                 Box::pin(async move {
                     let executor =
                         retention::RetentionExecutor::from_db(retention_db.as_ref()).await;
-                    for r in executor.run_all().await {
+                    let Some(results) = executor.run_all().await else {
+                        warn!("Retention already running");
+                        return;
+                    };
+                    for r in results {
+                        if r.status == "error" {
+                            warn!(table=%r.table_name, "Retention operation failed");
+                        }
                         if r.deleted > 0 {
                             info!(
                                 table = %r.table_name,
@@ -721,10 +577,6 @@ async fn main() -> Result<()> {
         });
         let source_down_db = db.clone();
         let source_down_adapter_stats = adapter_stats.clone();
-        let source_down_rules = alert_rules.clone();
-        let source_down_http_client = http_client.clone();
-        let source_down_dispatcher = notification_dispatcher.clone();
-        let source_down_siem_sender = siem_sender.clone();
         let source_down_state = source_down_state.clone();
         background_scheduler.add(
             "source_down",
@@ -732,31 +584,19 @@ async fn main() -> Result<()> {
             move || {
                 let source_down_db = source_down_db.clone();
                 let source_down_adapter_stats = source_down_adapter_stats.clone();
-                let source_down_rules = source_down_rules.clone();
-                let source_down_http_client = source_down_http_client.clone();
-                let source_down_dispatcher = source_down_dispatcher.clone();
-                let source_down_siem_sender = source_down_siem_sender.clone();
                 let source_down_state = source_down_state.clone();
                 Box::pin(async move {
                     let adapters = source_down_adapter_stats.read().await.clone();
-                    let rules = source_down_rules.read().await.clone();
-                    let firings = {
-                        let mut state = source_down_state.lock().await;
-                        alerts::evaluate_source_down_rules(
-                            &adapters,
-                            &rules,
-                            &mut *state,
-                            Utc::now(),
-                        )
-                    };
-                    for firing in firings {
-                        publish_alert_side_effects(&firing, &source_down_siem_sender);
-                        spawn_alert_delivery(
-                            source_down_db.clone(),
-                            source_down_http_client.clone(),
-                            source_down_dispatcher.clone(),
-                            firing,
-                        );
+                    let mut state = source_down_state.lock().await;
+                    if let Err(error) = publication::check_sources(
+                        &source_down_db,
+                        &adapters,
+                        &mut state,
+                        Utc::now(),
+                    )
+                    .await
+                    {
+                        warn!(%error,"Source status transaction failed");
                     }
                 })
             },
@@ -781,116 +621,27 @@ async fn main() -> Result<()> {
                 let ad_tls_addr = parse_socket_addr(&ad_tls_bind_str, DEFAULT_AD_TLS_ADDR)?;
                 let dhcp_tls_addr = parse_socket_addr(&dhcp_tls_bind_str, DEFAULT_DHCP_TLS_ADDR)?;
 
-                // AD TLS listener — feeds into the same sender as UDP AD adapter.
-                let ad_sender = sender.clone();
-                let ad_db = db.clone();
-                let ad_adapter_stats = adapter_stats.clone();
-                let ad_acceptor = acceptor.clone();
-                let ad_handler: tls_listener::MessageHandler =
-                    Arc::new(move |msg: &str, _peer: SocketAddr| {
-                        // Check for heartbeat first.
-                        let hb_db = ad_db.clone();
-                        let hb_adapter_stats = ad_adapter_stats.clone();
-                        let hb_msg = msg.to_string();
-                        tokio::spawn(async move {
-                            if tls_parsers::handle_heartbeat(&hb_msg, &hb_db).await {
-                                adapter_status::record_activity(&hb_adapter_stats, "AD TLS", false)
-                                    .await;
-                            }
-                        });
-
-                        if let Ok(Some(event)) = tls_parsers::parse_tls_syslog_ad(msg) {
-                            let s = ad_sender.clone();
-                            let stats = ad_adapter_stats.clone();
-                            tokio::spawn(async move {
-                                adapter_status::record_activity(&stats, "AD TLS", true).await;
-                                if let Err(err) = s.send(event).await {
-                                    warn!(error = %err, "Failed to send TLS AD event");
-                                }
-                            });
-                        }
-                        if let Ok(Some(event)) = tls_parsers::parse_tls_syslog_vpn(msg) {
-                            let s = ad_sender.clone();
-                            let stats = ad_adapter_stats.clone();
-                            tokio::spawn(async move {
-                                adapter_status::record_activity(&stats, "AD TLS", true).await;
-                                if let Err(err) = s.send(event).await {
-                                    warn!(error = %err, "Failed to send TLS VPN event");
-                                }
-                            });
-                        }
+                use tls_listener::Feed;
+                for (feed, addr) in [(Feed::Ad, ad_tls_addr), (Feed::Dhcp, dhcp_tls_addr)] {
+                    let acceptor = acceptor.clone();
+                    let handler = tls_listener::Handler {
+                        feed,
+                        db: db.clone(),
+                        stats: adapter_stats.clone(),
+                        sender: sender.clone(),
+                    };
+                    readiness.listen(feed.label(), move |bound| {
+                        tls_listener::run_tls_listener(
+                            addr,
+                            acceptor.clone(),
+                            handler.clone(),
+                            bound,
+                        )
                     });
-                tokio::spawn(async move {
-                    if let Err(err) = tls_listener::run_tls_listener(
-                        ad_tls_addr,
-                        ad_acceptor,
-                        ad_handler,
-                        "AD-TLS",
-                    )
-                    .await
-                    {
-                        warn!(error = %err, "AD TLS listener stopped");
-                    }
-                });
-
-                // DHCP TLS listener.
-                let dhcp_sender = sender.clone();
-                let dhcp_db = db.clone();
-                let dhcp_adapter_stats = adapter_stats.clone();
-                let dhcp_handler: tls_listener::MessageHandler =
-                    Arc::new(move |msg: &str, _peer: SocketAddr| {
-                        let hb_db = dhcp_db.clone();
-                        let hb_adapter_stats = dhcp_adapter_stats.clone();
-                        let hb_msg = msg.to_string();
-                        tokio::spawn(async move {
-                            if tls_parsers::handle_heartbeat(&hb_msg, &hb_db).await {
-                                adapter_status::record_activity(
-                                    &hb_adapter_stats,
-                                    "DHCP TLS",
-                                    false,
-                                )
-                                .await;
-                            }
-                        });
-
-                        if let Ok(Some((event, _options55))) =
-                            tls_parsers::parse_tls_syslog_dhcp(msg)
-                        {
-                            let s = dhcp_sender.clone();
-                            let stats = dhcp_adapter_stats.clone();
-                            tokio::spawn(async move {
-                                adapter_status::record_activity(&stats, "DHCP TLS", true).await;
-                                if let Err(err) = s.send(event).await {
-                                    warn!(error = %err, "Failed to send TLS DHCP event");
-                                }
-                            });
-                        }
-                        if let Ok(Some(event)) = tls_parsers::parse_tls_syslog_vpn(msg) {
-                            let s = dhcp_sender.clone();
-                            let stats = dhcp_adapter_stats.clone();
-                            tokio::spawn(async move {
-                                adapter_status::record_activity(&stats, "DHCP TLS", true).await;
-                                if let Err(err) = s.send(event).await {
-                                    warn!(error = %err, "Failed to send TLS VPN event");
-                                }
-                            });
-                        }
-                    });
-                tokio::spawn(async move {
-                    if let Err(err) = tls_listener::run_tls_listener(
-                        dhcp_tls_addr,
-                        acceptor,
-                        dhcp_handler,
-                        "DHCP-TLS",
-                    )
-                    .await
-                    {
-                        warn!(error = %err, "DHCP TLS listener stopped");
-                    }
-                });
+                }
 
                 info!(
-                    "TLS listeners started (AD: {}, DHCP: {})",
+                    "Starting TLS listeners (AD: {}, DHCP: {})",
                     ad_tls_addr, dhcp_tls_addr
                 );
             }
@@ -898,34 +649,41 @@ async fn main() -> Result<()> {
                 warn!(error = %err, "Failed to build TLS acceptor — TLS listeners disabled");
             }
         }
+    } else if tls_required {
+        error!("Agent TLS configured but certificate files missing, engine not ready");
     } else {
-        info!("TLS cert files not found — TLS listeners disabled (UDP-only mode)");
+        info!("Agent TLS not configured");
     }
 
-    info!("Engine running — press Ctrl+C to stop");
-    tokio::signal::ctrl_c().await?;
-    info!("Shutting down gracefully...");
+    drop(sender);
+    let producers = readiness.take_producers();
+    let readiness = Arc::new(readiness);
+    let admin_state = EngineAdminState {
+        dev_mode,
+        db: db.clone(),
+        readiness: readiness.clone(),
+        vendors: vendors.clone(),
+        adapter_stats: adapter_stats.clone(),
+        runtime_env,
+        service_token,
+        start_time,
+        live_tx: live_tx.clone(),
+    };
+    let admin_router: Router = admin_api::admin_router(admin_state);
+    info!(%admin_addr, "Starting admin HTTP API");
+    let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
+    let stop = intake.clone();
+    workers.spawn(async move {
+        axum::serve(admin_listener, admin_router)
+            .with_graceful_shutdown(async move { stop.stopped().await })
+            .await?;
+        Ok(())
+    });
+    info!("Engine running — send SIGTERM or press Ctrl+C to stop");
+    let signal = signals.wait().await?;
     SHUTDOWN.store(true, Ordering::SeqCst);
     firewall_push::set_shutdown(true);
-
-    // Stop listeners first to avoid ingesting new events during drain.
-    radius_handle.abort();
-    ad_handle.abort();
-    dhcp_handle.abort();
-    vpn_handle.abort();
-
-    // Close event channel and let in-flight events drain.
-    drop(sender);
-    let _ = tokio::time::timeout(Duration::from_secs(5), event_loop_handle).await;
-
-    // Close SIEM sender and give forwarder loop a chance to flush counters.
-    drop(siem_sender);
-    let _ = tokio::time::timeout(Duration::from_secs(5), siem_forwarder_handle).await;
-
-    db.close().await;
-    info!("Shutdown complete.");
-
-    Ok(())
+    shutdown::drain(signal, drain_timeout, &intake, producers, workers, &db).await
 }
 
 #[cfg(test)]

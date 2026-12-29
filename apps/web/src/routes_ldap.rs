@@ -119,9 +119,7 @@ fn is_valid_ldap_filter(filter: &str) -> bool {
                 _ => idx += 1,
             }
         }
-        let Some(eq_idx) = eq_pos else {
-            return None;
-        };
+        let eq_idx = eq_pos?;
         if eq_idx == start {
             return None;
         }
@@ -446,7 +444,7 @@ pub(crate) async fn user_groups(
 ) -> Result<impl IntoResponse, ApiError> {
     let db = helpers::require_db(&state, &auth.request_id)?;
     let rows = sqlx::query(
-        "SELECT group_name
+        "SELECT DISTINCT group_name
          FROM user_groups
          WHERE lower(username) = lower(?)
          ORDER BY group_name ASC",

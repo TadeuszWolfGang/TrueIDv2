@@ -9,6 +9,8 @@ use serde::Serialize;
 pub enum LiveEvent {
     /// New or updated identity mapping.
     MappingUpdate {
+        delivery_id: String,
+        event_id: Option<i64>,
         ip: String,
         user: String,
         mac: Option<String>,
@@ -17,6 +19,8 @@ pub enum LiveEvent {
     },
     /// Identity conflict detected.
     ConflictDetected {
+        delivery_id: String,
+        event_id: Option<i64>,
         id: i64,
         conflict_type: String,
         severity: String,
@@ -27,6 +31,8 @@ pub enum LiveEvent {
     },
     /// Alert fired.
     AlertFired {
+        delivery_id: String,
+        event_id: Option<i64>,
         rule_name: String,
         rule_type: String,
         severity: String,

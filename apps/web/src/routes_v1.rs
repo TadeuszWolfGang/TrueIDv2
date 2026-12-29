@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::sync::Arc;
 use tracing::warn;
-use trueid_common::db::{Db, MAPPING_SELECT};
+use trueid_common::db::{Db, KEY_CHECK_HEADER, KEY_CHECK_MARKER, MAPPING_SELECT};
 use trueid_common::model::DeviceMapping;
 use trueid_common::pagination::PaginationParams;
 
@@ -46,6 +46,63 @@ pub(crate) async fn health() -> StatusCode {
     StatusCode::OK
 }
 
+/// Only publish aggregate readiness. Keep diagnostics behind existing access controls.
+pub(crate) async fn ready(State(s): State<AppState>) -> impl IntoResponse {
+    let (code, status) = if check_dependencies(&s).await.is_ok() {
+        (StatusCode::OK, "ready")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not_ready")
+    };
+    (
+        code,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"status":status})),
+    )
+}
+
+async fn check_dependencies(s: &AppState) -> Result<()> {
+    use std::time::Duration;
+    // Bound public probe concurrency and avoid queuing behind other probes.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    static CLIENT: std::sync::LazyLock<reqwest::Result<reqwest::Client>> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_millis(1500))
+                .build()
+        });
+    let _slot = SLOTS.try_acquire()?;
+    let db =
+        s.db.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no database"))?;
+    tokio::time::timeout(Duration::from_millis(500), db.check_ready()).await??;
+    let client = CLIENT
+        .as_ref()
+        .map_err(|_| anyhow::anyhow!("probe unavailable"))?;
+    let mut request = client.get(format!(
+        "{}/engine/ready",
+        s.engine_url.trim_end_matches('/')
+    ));
+    if let Some(token) = &s.engine_service_token {
+        request = request.header("X-Service-Token", token);
+    }
+    // Never send the key itself, a stable fingerprint or an integration secret.
+    if db.encryption_key_present().is_some() {
+        let mut check =
+            axum::http::HeaderValue::from_str(&db.encrypt_config_value(KEY_CHECK_MARKER)?)?;
+        check.set_sensitive(true);
+        request = request.header(KEY_CHECK_HEADER, check);
+    } else {
+        anyhow::ensure!(s.dev_mode);
+    }
+    let response = request.send().await?;
+    anyhow::ensure!(response.status() == StatusCode::OK);
+    let report = response.json::<serde_json::Value>().await?;
+    anyhow::ensure!(report["status"] == "ready");
+    Ok(())
+}
+
 /// Proxies v1 stats endpoint to engine.
 ///
 /// Parameters: `s` - shared app state.
@@ -72,6 +129,7 @@ pub(crate) struct MappingsQuery {
 #[derive(Serialize)]
 pub(crate) struct PaginatedMappings {
     data: Vec<DeviceMapping>,
+    snapshot: String,
     total: i64,
     page: i64,
     per_page: i64,
@@ -99,7 +157,7 @@ pub(crate) async fn api_v1_mappings(
         Some("user") => "m.user",
         Some("confidence") => "m.confidence",
         Some("source") => "m.source",
-        _ => "m.last_seen",
+        _ => "m.last_seen_utc",
     };
     let order = if q.order.as_deref() == Some("asc") {
         "ASC"
@@ -142,17 +200,29 @@ pub(crate) async fn api_v1_mappings(
          FROM mappings m
          LEFT JOIN subnets s ON m.subnet_id = s.id
          LEFT JOIN dns_cache d ON m.ip = d.ip
-         {where_clause} ORDER BY {sort_col} {order} LIMIT ? OFFSET ?",
+         {where_clause} ORDER BY {sort_col} {order}, m.ip ASC LIMIT ? OFFSET ?",
     );
 
-    let pool = db.pool();
+    let failure = |e: sqlx::Error| {
+        warn!(error = %e, "Mappings snapshot failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error":"query failed"})),
+        )
+    };
+    let mut tx = db.pool().begin().await.map_err(failure)?;
+    let snapshot: String =
+        sqlx::query_scalar("SELECT version FROM mapping_snapshot WHERE singleton=1")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(failure)?;
 
     let total: i64 = {
         let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str()));
         for b in &binds {
             q = q.bind(b.clone());
         }
-        q.fetch_one(pool).await.map_err(|e| {
+        q.fetch_one(&mut *tx).await.map_err(|e| {
             warn!(error = %e, "Mappings count query failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -167,7 +237,7 @@ pub(crate) async fn api_v1_mappings(
             q = q.bind(b.clone());
         }
         q = q.bind(per_page).bind(offset);
-        q.fetch_all(pool).await.map_err(|e| {
+        q.fetch_all(&mut *tx).await.map_err(|e| {
             warn!(error = %e, "Mappings data query failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -188,7 +258,9 @@ pub(crate) async fn api_v1_mappings(
         data.push(mapping);
     }
 
+    tx.commit().await.map_err(failure)?;
     Ok(Json(PaginatedMappings {
+        snapshot,
         data,
         total,
         page,
@@ -199,6 +271,7 @@ pub(crate) async fn api_v1_mappings(
 /// Query params for events list.
 #[derive(Deserialize)]
 pub(crate) struct EventsQuery {
+    after_id: Option<i64>,
     source: Option<String>,
     ip: Option<String>,
     user: Option<String>,
@@ -217,6 +290,31 @@ pub(crate) async fn api_v1_events(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let db = require_db(&s)?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    if let Some(after) = q.after_id {
+        if after < 0
+            || q.ip.is_some()
+            || q.user.is_some()
+            || q.source.is_some()
+            || q.since.is_some()
+            || q.until.is_some()
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":"invalid event cursor or filters"})),
+            ));
+        }
+        let page = event_page(db, after, limit).await.map_err(|e| {
+            warn!(error=%e,"Event cursor query failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"event cursor failed"})),
+            )
+        })?;
+        return page.map(Json).ok_or((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error":"event_history_gap"})),
+        ));
+    }
     let since_dt = q
         .since
         .and_then(|ts| Utc.timestamp_opt(ts, 0).single())
@@ -245,7 +343,7 @@ pub(crate) async fn api_v1_events(
 
     let where_clause = format!("WHERE {}", conditions.join(" AND "));
     let sql = format!(
-        "SELECT id, ip, user, source, timestamp, raw_data FROM events {} ORDER BY timestamp DESC LIMIT ?",
+        "SELECT id, ip, user, source, timestamp, raw_data, windows_event_id, windows_record_id, event_kind, outcome, agent, source_time, received_at, source_status FROM events {} ORDER BY timestamp DESC LIMIT ?",
         where_clause,
     );
 
@@ -281,10 +379,65 @@ pub(crate) async fn api_v1_events(
             source: r.try_get("source").unwrap_or_default(),
             timestamp: r.try_get("timestamp").unwrap_or_else(|_| Utc::now()),
             raw_data: r.try_get("raw_data").unwrap_or_default(),
+            windows_event_id: r.try_get("windows_event_id").unwrap_or_default(),
+            windows_record_id: r.try_get("windows_record_id").unwrap_or_default(),
+            event_kind: r.try_get("event_kind").unwrap_or_default(),
+            outcome: r.try_get("outcome").unwrap_or_default(),
+            agent: r.try_get("agent").unwrap_or_default(),
+            source_time: r.try_get("source_time").unwrap_or_default(),
+            received_at: r.try_get("received_at").unwrap_or_default(),
+            source_status: r.try_get("source_status").unwrap_or_default(),
         });
     }
 
-    Ok(Json(results))
+    Ok(Json(serde_json::json!(results)))
+}
+
+/// Read the cursor anchor, high-water mark and page in one SQLite snapshot.
+/// Never infer completeness from a short page after retention or restore.
+async fn event_page(db: &Db, after: i64, limit: i64) -> Result<Option<serde_json::Value>> {
+    let mut tx = db.pool().begin().await?;
+    let high: i64 = sqlx::query_scalar(
+        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='events'),0)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if high < after {
+        return Ok(None);
+    }
+    let rows=sqlx::query("SELECT id,ip,user,source,timestamp,raw_data FROM events WHERE id>=? ORDER BY id ASC LIMIT ?")
+        .bind(after).bind(limit+i64::from(after>0)).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    let expected = (high - after).min(limit);
+    if rows.len() as i64 != expected + i64::from(after > 0) {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    let mut anchor = String::new();
+    let mut next = after.max(1);
+    for row in rows {
+        let id: i64 = row.try_get("id")?;
+        if id != next {
+            return Ok(None);
+        }
+        next = next.saturating_add(1);
+        let mut item = serde_json::json!({
+            "id":id,"ip":row.try_get::<String,_>("ip")?,
+            "user":row.try_get::<String,_>("user")?,"source":row.try_get::<String,_>("source")?,
+            "timestamp":row.try_get::<chrono::DateTime<Utc>,_>("timestamp")?,
+            "raw_data":row.try_get::<String,_>("raw_data")?
+        });
+        let token = trueid_common::db_auth::sha256_hex(&item.to_string());
+        if id == after {
+            anchor = token;
+        } else {
+            item["receipt"] = serde_json::Value::String(token);
+            data.push(item);
+        }
+    }
+    Ok(Some(
+        serde_json::json!({"high_water":high,"anchor":anchor,"data":data}),
+    ))
 }
 
 /// Lookup endpoint response.

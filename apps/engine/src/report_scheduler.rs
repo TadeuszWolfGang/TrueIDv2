@@ -182,7 +182,7 @@ pub async fn generate_report_for_schedule(
             .await
             .unwrap_or(0);
         let events_total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM events WHERE timestamp >= datetime('now', ? || ' days')",
+            "SELECT COUNT(*) FROM events WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')",
         )
         .bind(-lookback_days)
         .fetch_one(db.pool())
@@ -245,7 +245,7 @@ pub async fn generate_report_for_schedule(
 
     if wants("alerts") {
         let fired: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM alert_history WHERE fired_at >= datetime('now', ? || ' days')",
+            "SELECT COUNT(*) FROM alert_history WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days')",
         )
         .bind(-lookback_days)
         .fetch_one(db.pool())
@@ -356,7 +356,7 @@ pub async fn update_last_sent(db: &Db, schedule_id: i64) -> anyhow::Result<()> {
 /// Parameters: `db` - shared DB handle, `schedule` - schedule row.
 /// Returns: send result.
 pub async fn run_schedule_now(db: Arc<Db>, schedule: ReportSchedule) -> SendNowResult {
-    let dispatcher = NotificationDispatcher::new(db.clone(), reqwest::Client::new());
+    let dispatcher = NotificationDispatcher::new(db.clone());
     let report = match generate_report_for_schedule(db.as_ref(), &schedule).await {
         Ok(report) => report,
         Err(e) => {

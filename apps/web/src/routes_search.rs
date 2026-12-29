@@ -1,5 +1,6 @@
 //! Unified v2 search and export endpoints.
 
+use axum::body::{Body, Bytes};
 use axum::{
     extract::{Query, State},
     http::{
@@ -12,7 +13,9 @@ use axum::{
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tracing::warn;
 
 use crate::error::{self, ApiError};
@@ -28,6 +31,7 @@ const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
 const EXPORT_MAPPINGS_MAX_ROWS: i64 = 100_000;
 const EXPORT_EVENTS_MAX_ROWS: i64 = 100_000;
+const EXPORT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Raw bind parameter for dynamic SQL queries.
 #[derive(Debug, Clone)]
@@ -48,6 +52,8 @@ enum SearchScope {
 /// Query parameters for unified search endpoint.
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
+    pub format: Option<String>,
+    pub cursor: Option<String>,
     pub q: Option<String>,
     pub ip: Option<String>,
     pub user: Option<String>,
@@ -66,40 +72,19 @@ pub struct SearchQuery {
     pub order: Option<String>,
 }
 
-/// Query parameters for mappings export.
-#[derive(Debug, Deserialize)]
-pub struct ExportMappingsQuery {
-    pub format: Option<String>,
-    pub ip: Option<String>,
-    pub user: Option<String>,
-    pub mac: Option<String>,
-    pub vendor: Option<String>,
-    pub source: Option<String>,
-    pub active: Option<bool>,
-    #[serde(rename = "from")]
-    pub from_ts: Option<String>,
-    #[serde(rename = "to")]
-    pub to_ts: Option<String>,
-}
-
-/// Query parameters for events export.
-#[derive(Debug, Deserialize)]
-pub struct ExportEventsQuery {
-    pub format: Option<String>,
-    pub ip: Option<String>,
-    pub user: Option<String>,
-    pub source: Option<String>,
-    #[serde(rename = "from")]
-    pub from_ts: Option<String>,
-    #[serde(rename = "to")]
-    pub to_ts: Option<String>,
-}
-
 /// Paginated section for a single entity type.
 #[derive(Debug, Serialize)]
 struct SearchSection<T> {
     data: Vec<T>,
     total: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<MappingStats>,
+}
+
+#[derive(Default, Debug, Serialize)]
+struct MappingStats {
+    active: i64,
+    source_counts: std::collections::BTreeMap<String, i64>,
 }
 
 /// Response model for `/api/v2/search`.
@@ -208,8 +193,8 @@ fn mappings_sort_column(raw: Option<&str>) -> &'static str {
         Some("ip") => "m.ip",
         Some("user") => "m.user",
         Some("source") => "m.source",
-        Some("last_seen") => "m.last_seen",
-        _ => "m.last_seen",
+        Some("last_seen") => "m.last_seen_utc",
+        _ => "m.last_seen_utc",
     }
 }
 
@@ -245,30 +230,33 @@ fn apply_binds<'q>(
     query
 }
 
-/// Builds mappings filter SQL and bind values.
-///
-/// Parameters: `q` - search query, `from_dt`/`to_dt` - parsed time range, `include_free_text`.
-/// Returns: tuple of conditions and bind parameters.
+/// Match both persisted wire labels and historical Rust variant names.
+fn source_pair(source: &str) -> (&str, &str) {
+    match source {
+        "vpn_anyconnect" | "VpnAnyConnect" => ("vpn_anyconnect", "VpnAnyConnect"),
+        "vpn_globalprotect" | "VpnGlobalProtect" => ("vpn_globalprotect", "VpnGlobalProtect"),
+        "vpn_fortinet" | "VpnFortinet" => ("vpn_fortinet", "VpnFortinet"),
+        "Dhcp" | "DhcpLease" => ("Dhcp", "DhcpLease"),
+        other => (other, other),
+    }
+}
+
 fn build_mappings_filters(
     q: &SearchQuery,
     from_dt: Option<DateTime<Utc>>,
     to_dt: Option<DateTime<Utc>>,
-    include_free_text: bool,
 ) -> (Vec<String>, Vec<BindParam>) {
     let mut conditions = Vec::new();
     let mut binds = Vec::new();
 
-    if include_free_text {
-        if let Some(search) = &q.q {
-            conditions.push(
-                "(m.ip LIKE ? OR m.user LIKE ? OR m.mac LIKE ? OR m.vendor LIKE ?)".to_string(),
-            );
-            let like = format!("%{search}%");
-            binds.push(BindParam::Text(like.clone()));
-            binds.push(BindParam::Text(like.clone()));
-            binds.push(BindParam::Text(like.clone()));
-            binds.push(BindParam::Text(like));
-        }
+    if let Some(search) = &q.q {
+        conditions
+            .push("(m.ip LIKE ? OR m.user LIKE ? OR m.mac LIKE ? OR m.vendor LIKE ?)".to_string());
+        let like = format!("%{search}%");
+        binds.push(BindParam::Text(like.clone()));
+        binds.push(BindParam::Text(like.clone()));
+        binds.push(BindParam::Text(like.clone()));
+        binds.push(BindParam::Text(like));
     }
     if let Some(ip) = &q.ip {
         conditions.push("m.ip = ?".to_string());
@@ -287,8 +275,9 @@ fn build_mappings_filters(
         binds.push(BindParam::Text(format!("%{vendor}%")));
     }
     if let Some(source) = &q.source {
-        conditions.push("m.source = ?".to_string());
-        binds.push(BindParam::Text(source.clone()));
+        conditions.push("m.source IN (?,?)".to_string());
+        let (a, b) = source_pair(source);
+        binds.extend([BindParam::Text(a.to_owned()), BindParam::Text(b.to_owned())]);
     }
     if let Some(active) = q.active {
         if active {
@@ -298,11 +287,11 @@ fn build_mappings_filters(
         }
     }
     if let Some(from) = from_dt {
-        conditions.push("m.last_seen >= ?".to_string());
+        conditions.push("m.last_seen_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?)".to_string());
         binds.push(BindParam::DateTime(from));
     }
     if let Some(to) = to_dt {
-        conditions.push("m.last_seen <= ?".to_string());
+        conditions.push("m.last_seen_utc <= strftime('%Y-%m-%dT%H:%M:%fZ', ?)".to_string());
         binds.push(BindParam::DateTime(to));
     }
 
@@ -311,24 +300,21 @@ fn build_mappings_filters(
 
 /// Builds events filter SQL and bind values.
 ///
-/// Parameters: `q` - search query, `from_dt`/`to_dt` - parsed time range, `include_free_text`.
+/// Parameters: `q` - search query, `from_dt`/`to_dt` - parsed time range.
 /// Returns: tuple of conditions and bind parameters.
 fn build_events_filters(
     q: &SearchQuery,
     from_dt: Option<DateTime<Utc>>,
     to_dt: Option<DateTime<Utc>>,
-    include_free_text: bool,
 ) -> (Vec<String>, Vec<BindParam>) {
     let mut conditions = Vec::new();
     let mut binds = Vec::new();
 
-    if include_free_text {
-        if let Some(search) = &q.q {
-            conditions.push("(ip LIKE ? OR user LIKE ?)".to_string());
-            let like = format!("%{search}%");
-            binds.push(BindParam::Text(like.clone()));
-            binds.push(BindParam::Text(like));
-        }
+    if let Some(search) = &q.q {
+        conditions.push("(ip LIKE ? OR user LIKE ?)".to_string());
+        let like = format!("%{search}%");
+        binds.push(BindParam::Text(like.clone()));
+        binds.push(BindParam::Text(like));
     }
     if let Some(ip) = &q.ip {
         conditions.push("ip = ?".to_string());
@@ -339,8 +325,9 @@ fn build_events_filters(
         binds.push(BindParam::Text(user.clone()));
     }
     if let Some(source) = &q.source {
-        conditions.push("source = ?".to_string());
-        binds.push(BindParam::Text(source.clone()));
+        conditions.push("source IN (?,?)".to_string());
+        let (a, b) = source_pair(source);
+        binds.extend([BindParam::Text(a.to_owned()), BindParam::Text(b.to_owned())]);
     }
     if let Some(from) = from_dt {
         conditions.push("timestamp >= ?".to_string());
@@ -382,47 +369,6 @@ fn source_to_str(source: trueid_common::model::SourceType) -> &'static str {
     }
 }
 
-/// Builds export response with attachment headers.
-///
-/// Parameters: `content_type` - MIME type, `filename` - output filename,
-/// `body` - serialized payload, `truncated` - whether result was capped.
-/// Returns: HTTP response payload with headers.
-fn build_export_response(
-    content_type: &str,
-    filename: &str,
-    body: String,
-    truncated: bool,
-    request_id: &str,
-) -> Result<impl IntoResponse, ApiError> {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_str(content_type).map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error::INTERNAL_ERROR,
-                "Failed to set Content-Type header",
-            )
-            .with_request_id(request_id)
-        })?,
-    );
-    headers.insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error::INTERNAL_ERROR,
-                "Failed to set Content-Disposition header",
-            )
-            .with_request_id(request_id)
-        })?,
-    );
-    if truncated {
-        headers.insert("x-trueid-truncated", HeaderValue::from_static("true"));
-    }
-    Ok((headers, body))
-}
-
 /// Performs unified v2 search over mappings/events based on scope and filters.
 ///
 /// Parameters: `auth` - authenticated user context, `q` - filter/query params, `state` - app state.
@@ -452,42 +398,54 @@ pub async fn search(
     let mut events: Option<SearchSection<StoredEvent>> = None;
 
     if scope == SearchScope::All || scope == SearchScope::Mappings {
-        let (conditions, mut binds) = build_mappings_filters(&q, from_dt, to_dt, true);
+        let (conditions, mut binds) = build_mappings_filters(&q, from_dt, to_dt);
         let where_clause = if conditions.is_empty() {
             String::new()
         } else {
             format!("WHERE {}", conditions.join(" AND "))
         };
-        let count_sql = format!("SELECT COUNT(*) as c FROM mappings m {where_clause}");
+        let failure = |e: sqlx::Error| {
+            warn!(error=%e,"Search mappings snapshot failed");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error::INTERNAL_ERROR,
+                "Failed to read mappings",
+            )
+            .with_request_id(&auth.request_id)
+        };
+        let mut tx = pool.begin().await.map_err(failure)?;
+        let count_sql=format!("SELECT m.source,COUNT(*) AS c, SUM(m.is_active) AS active FROM mappings m {where_clause} GROUP BY m.source");
         let data_sql = format!(
             "{MAPPING_SELECT}
              FROM mappings m
              LEFT JOIN subnets s ON m.subnet_id = s.id
              LEFT JOIN dns_cache d ON m.ip = d.ip
-             {where_clause} ORDER BY {} {} LIMIT ? OFFSET ?",
+             {where_clause} ORDER BY {} {}, m.ip ASC LIMIT ? OFFSET ?",
             mappings_sort_column(q.sort.as_deref()),
             order
         );
 
-        let total: i64 = apply_binds(sqlx::query(sqlx::AssertSqlSafe(count_sql.as_str())), &binds)
-            .fetch_one(pool)
+        let mut stats = MappingStats::default();
+        let mut total = 0;
+        for row in apply_binds(sqlx::query(sqlx::AssertSqlSafe(count_sql.as_str())), &binds)
+            .fetch_all(&mut *tx)
             .await
-            .map_err(|e| {
-                warn!(error = %e, "Search mappings count query failed");
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    error::INTERNAL_ERROR,
-                    "Failed to execute mappings count query",
-                )
-                .with_request_id(&auth.request_id)
-            })?
-            .try_get("c")
-            .unwrap_or(0);
+            .map_err(failure)?
+        {
+            let count: i64 = row.try_get("c").map_err(failure)?;
+            let raw: String = row.try_get("source").map_err(failure)?;
+            *stats
+                .source_counts
+                .entry(source_pair(&raw).1.to_owned())
+                .or_default() += count;
+            total += count;
+            stats.active += row.try_get::<i64, _>("active").map_err(failure)?;
+        }
 
         binds.push(BindParam::I64(i64::from(limit)));
         binds.push(BindParam::I64(offset));
         let rows = apply_binds(sqlx::query(sqlx::AssertSqlSafe(data_sql.as_str())), &binds)
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|e| {
                 warn!(error = %e, "Search mappings data query failed");
@@ -513,11 +471,16 @@ pub async fn search(
             data.push(mapping);
         }
 
-        mappings = Some(SearchSection { data, total });
+        tx.commit().await.map_err(failure)?;
+        mappings = Some(SearchSection {
+            data,
+            total,
+            stats: Some(stats),
+        });
     }
 
     if scope == SearchScope::All || scope == SearchScope::Events {
-        let (conditions, mut binds) = build_events_filters(&q, from_dt, to_dt, true);
+        let (conditions, mut binds) = build_events_filters(&q, from_dt, to_dt);
         let where_clause = if conditions.is_empty() {
             String::new()
         } else {
@@ -525,8 +488,8 @@ pub async fn search(
         };
         let count_sql = format!("SELECT COUNT(*) as c FROM events {where_clause}");
         let data_sql = format!(
-            "SELECT id, ip, user, source, timestamp, raw_data \
-             FROM events {where_clause} ORDER BY {} {} LIMIT ? OFFSET ?",
+            "SELECT id, ip, user, source, timestamp, raw_data, windows_event_id, windows_record_id, event_kind, outcome, agent, source_time, received_at, source_status \
+             FROM events {where_clause} ORDER BY {} {}, id DESC LIMIT ? OFFSET ?",
             events_sort_column(q.sort.as_deref()),
             order
         );
@@ -570,10 +533,22 @@ pub async fn search(
                 source: row.try_get("source").unwrap_or_default(),
                 timestamp: row.try_get("timestamp").unwrap_or_else(|_| Utc::now()),
                 raw_data: row.try_get("raw_data").unwrap_or_default(),
+                windows_event_id: row.try_get("windows_event_id").unwrap_or_default(),
+                windows_record_id: row.try_get("windows_record_id").unwrap_or_default(),
+                event_kind: row.try_get("event_kind").unwrap_or_default(),
+                outcome: row.try_get("outcome").unwrap_or_default(),
+                agent: row.try_get("agent").unwrap_or_default(),
+                source_time: row.try_get("source_time").unwrap_or_default(),
+                received_at: row.try_get("received_at").unwrap_or_default(),
+                source_status: row.try_get("source_status").unwrap_or_default(),
             });
         }
 
-        events = Some(SearchSection { data, total });
+        events = Some(SearchSection {
+            data,
+            total,
+            stats: None,
+        });
     }
 
     Ok(Json(SearchResponse {
@@ -585,292 +560,328 @@ pub async fn search(
     }))
 }
 
-/// Exports filtered mappings as JSON or CSV attachment.
-///
-/// Parameters: `auth` - authenticated user context, `q` - export filters, `state` - app state.
-/// Returns: downloadable file response.
 pub async fn export_mappings(
     auth: AuthUser,
-    Query(q): Query<ExportMappingsQuery>,
+    Query(q): Query<SearchQuery>,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let db = helpers::require_db(&state, &auth.request_id)?;
+    export(auth, q, state, true).await
+}
 
-    let format = parse_export_format(q.format.as_deref(), &auth.request_id)?;
-    let from_dt = parse_datetime_param(&q.from_ts, "from", &auth.request_id)?;
-    let to_dt = parse_datetime_param(&q.to_ts, "to", &auth.request_id)?;
+pub async fn export_events(
+    auth: AuthUser,
+    Query(q): Query<SearchQuery>,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    export(auth, q, state, false).await
+}
 
-    let search_like = SearchQuery {
-        q: None,
-        ip: q.ip.clone(),
-        user: q.user.clone(),
-        mac: q.mac.clone(),
-        vendor: q.vendor.clone(),
-        source: q.source.clone(),
-        active: q.active,
-        from_ts: q.from_ts.clone(),
-        to_ts: q.to_ts.clone(),
-        scope: None,
-        page: None,
-        limit: None,
-        sort: Some("last_seen".to_string()),
-        order: Some("desc".to_string()),
-    };
-    let (conditions, binds) = build_mappings_filters(&search_like, from_dt, to_dt, false);
-    let where_clause = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    };
-    let count_sql = format!(
-        "SELECT COUNT(*) as c
-         FROM mappings m
-         LEFT JOIN subnets s ON m.subnet_id = s.id
-         LEFT JOIN dns_cache d ON m.ip = d.ip
-         {where_clause}"
-    );
-    let total: i64 = apply_binds(sqlx::query(sqlx::AssertSqlSafe(count_sql.as_str())), &binds)
-        .fetch_one(db.pool())
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "Export mappings count query failed");
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error::INTERNAL_ERROR,
-                "Failed to count mappings for export",
-            )
-            .with_request_id(&auth.request_id)
-        })?
-        .try_get("c")
-        .unwrap_or(0);
-    let truncated = total > EXPORT_MAPPINGS_MAX_ROWS;
-    let sql = format!(
-        "{MAPPING_SELECT}
-         FROM mappings m
-         LEFT JOIN subnets s ON m.subnet_id = s.id
-         LEFT JOIN dns_cache d ON m.ip = d.ip
-         {where_clause} ORDER BY m.last_seen DESC LIMIT ?"
-    );
-    let mut export_binds = binds;
-    export_binds.push(BindParam::I64(EXPORT_MAPPINGS_MAX_ROWS));
-
-    let rows = apply_binds(
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str())),
-        &export_binds,
-    )
-    .fetch_all(db.pool())
-    .await
-    .map_err(|e| {
-        warn!(error = %e, "Export mappings query failed");
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error::INTERNAL_ERROR,
-            "Failed to export mappings",
-        )
-        .with_request_id(&auth.request_id)
-    })?;
-
-    let mut data = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mapping = DeviceMapping::from_row(&row).map_err(|e| {
-            warn!(error = %e, "Export mappings row decode failed");
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error::INTERNAL_ERROR,
-                "Failed to decode mappings row",
-            )
-            .with_request_id(&auth.request_id)
-        })?;
-        data.push(mapping);
-    }
-
-    let details = format!("format={format}, filters={q:?}");
-    helpers::audit(db, &auth, "export_mappings", None, Some(&details)).await;
-
-    let date = Utc::now().format("%Y%m%d").to_string();
-    if format == "json" {
-        let body = serde_json::to_string(&data).map_err(|e| {
-            warn!(error = %e, "Mappings JSON serialization failed");
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error::INTERNAL_ERROR,
-                "Failed to serialize mappings export",
-            )
-            .with_request_id(&auth.request_id)
-        })?;
-        return build_export_response(
-            "application/json",
-            &format!("trueid-mappings-{date}.json"),
-            body,
-            truncated,
-            &auth.request_id,
-        );
-    }
-
-    let mut csv = String::from(
-        "ip,user,mac,source,last_seen,confidence,is_active,vendor,subnet_id,subnet_name,hostname,device_type,multi_user,current_users,groups\n",
-    );
-    for row in &data {
-        let user = row.current_users.first().cloned().unwrap_or_default();
-        let current_users = row.current_users.join(";");
-        let groups = row.groups.as_ref().map(|g| g.join(";")).unwrap_or_default();
-        let line = format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-            csv_escape(&row.ip),
-            csv_escape(&user),
-            csv_escape(row.mac.as_deref().unwrap_or("")),
-            csv_escape(source_to_str(row.source)),
-            csv_escape(&row.last_seen.to_rfc3339()),
-            row.confidence_score,
-            row.is_active,
-            csv_escape(row.vendor.as_deref().unwrap_or("")),
-            row.subnet_id.map(|v| v.to_string()).unwrap_or_default(),
-            csv_escape(row.subnet_name.as_deref().unwrap_or("")),
-            csv_escape(row.hostname.as_deref().unwrap_or("")),
-            csv_escape(row.device_type.as_deref().unwrap_or("")),
-            row.multi_user,
-            csv_escape(&current_users),
-            csv_escape(&groups),
-        );
-        csv.push_str(&line);
-    }
-
-    build_export_response(
-        "text/csv",
-        &format!("trueid-mappings-{date}.csv"),
-        csv,
-        truncated,
-        &auth.request_id,
+fn mapping_csv(row: &DeviceMapping) -> String {
+    let user = row.selected_user.as_deref().unwrap_or_default();
+    let current_users = row.current_users.join(";");
+    let groups = row.groups.as_ref().map(|g| g.join(";")).unwrap_or_default();
+    format!(
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+        csv_escape(&row.ip),
+        csv_escape(user),
+        csv_escape(row.mac.as_deref().unwrap_or("")),
+        csv_escape(source_to_str(row.source)),
+        csv_escape(&row.last_seen.to_rfc3339()),
+        row.confidence_score,
+        row.is_active,
+        csv_escape(row.vendor.as_deref().unwrap_or("")),
+        row.subnet_id.map(|v| v.to_string()).unwrap_or_default(),
+        csv_escape(row.subnet_name.as_deref().unwrap_or("")),
+        csv_escape(row.hostname.as_deref().unwrap_or("")),
+        csv_escape(row.device_type.as_deref().unwrap_or("")),
+        row.multi_user,
+        csv_escape(&current_users),
+        csv_escape(&groups),
     )
 }
 
-/// Exports filtered events as JSON or CSV attachment with safety cap.
-///
-/// Parameters: `auth` - authenticated user context, `q` - export filters, `state` - app state.
-/// Returns: downloadable file response and truncation header when capped.
-pub async fn export_events(
+fn event_csv(row: &StoredEvent) -> String {
+    format!(
+        "{},{},{},{},{},{}\n",
+        row.id,
+        csv_escape(&row.ip),
+        csv_escape(&row.user),
+        csv_escape(&row.source),
+        csv_escape(&row.timestamp.to_rfc3339()),
+        csv_escape(&row.raw_data),
+    )
+}
+
+type Output = mpsc::Sender<std::io::Result<Bytes>>;
+
+struct Export {
+    sql: String,
+    binds: Vec<BindParam>,
+    mappings: bool,
+    json: bool,
+}
+
+impl Export {
+    async fn stream(
+        self,
+        mut tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+        send: &Output,
+        send_timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let header=match (self.json,self.mappings) {
+            (true,_)=>"[",
+            (false,true)=>"ip,user,mac,source,last_seen,confidence,is_active,vendor,subnet_id,subnet_name,hostname,device_type,multi_user,current_users,groups\n",
+            (false,false)=>"id,ip,user,source,timestamp,raw_data\n",
+        };
+        let mut buf = header.as_bytes().to_vec();
+        let mut rows = apply_binds(
+            sqlx::query(sqlx::AssertSqlSafe(self.sql.as_str())),
+            &self.binds,
+        )
+        .fetch(&mut *tx);
+        let mut first = true;
+        while let Some(row) = rows.next().await {
+            let r = row?;
+            if self.json && !first {
+                buf.push(b',');
+            }
+            first = false;
+            if self.mappings {
+                let item = DeviceMapping::from_row(&r)?;
+                if self.json {
+                    serde_json::to_writer(&mut buf, &item)?;
+                } else {
+                    buf.extend(mapping_csv(&item).as_bytes());
+                }
+            } else {
+                let item = StoredEvent {
+                    id: r.try_get("id")?,
+                    ip: r.try_get("ip")?,
+                    user: r.try_get("user")?,
+                    source: r.try_get("source")?,
+                    timestamp: r.try_get("timestamp")?,
+                    raw_data: r.try_get("raw_data")?,
+                    windows_event_id: r.try_get("windows_event_id")?,
+                    windows_record_id: r.try_get("windows_record_id")?,
+                    event_kind: r.try_get("event_kind")?,
+                    outcome: r.try_get("outcome")?,
+                    agent: r.try_get("agent")?,
+                    source_time: r.try_get("source_time")?,
+                    received_at: r.try_get("received_at")?,
+                    source_status: r.try_get("source_status")?,
+                };
+                if self.json {
+                    serde_json::to_writer(&mut buf, &item)?;
+                } else {
+                    buf.extend(event_csv(&item).as_bytes());
+                }
+            }
+            if buf.len() >= 64 * 1024 {
+                // A stalled download must not hold its SQLite read transaction
+                // indefinitely and prevent WAL reuse. Limit each blocked send,
+                // leaving the total duration of a progressing export unrestricted.
+                let chunk = Ok(Bytes::from(std::mem::take(&mut buf)));
+                match send.send_timeout(chunk, send_timeout).await {
+                    Ok(()) => {}
+                    Err(mpsc::error::SendTimeoutError::Closed(_)) => return Ok(()),
+                    Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                        anyhow::bail!("Export consumer stalled")
+                    }
+                }
+            }
+        }
+        drop(rows);
+        tx.commit().await?;
+        if self.json {
+            buf.push(b']');
+        }
+        let _ = send.send(Ok(Bytes::from(buf))).await;
+        Ok(())
+    }
+}
+
+async fn export(
     auth: AuthUser,
-    Query(q): Query<ExportEventsQuery>,
-    State(state): State<AppState>,
+    mut q: SearchQuery,
+    state: AppState,
+    mappings: bool,
 ) -> Result<impl IntoResponse, ApiError> {
     let db = helpers::require_db(&state, &auth.request_id)?;
-
     let format = parse_export_format(q.format.as_deref(), &auth.request_id)?;
-    let from_dt = parse_datetime_param(&q.from_ts, "from", &auth.request_id)?;
-    let to_dt = parse_datetime_param(&q.to_ts, "to", &auth.request_id)?;
-
-    let search_like = SearchQuery {
-        q: None,
-        ip: q.ip.clone(),
-        user: q.user.clone(),
-        mac: None,
-        vendor: None,
-        source: q.source.clone(),
-        active: None,
-        from_ts: q.from_ts.clone(),
-        to_ts: q.to_ts.clone(),
-        scope: None,
-        page: None,
-        limit: None,
-        sort: Some("timestamp".to_string()),
-        order: Some("desc".to_string()),
+    let from = parse_datetime_param(&q.from_ts, "from", &auth.request_id)?;
+    let to = parse_datetime_param(&q.to_ts, "to", &auth.request_id)?;
+    let (kind, cap, (conditions, mut binds)) = if mappings {
+        (
+            "mappings",
+            EXPORT_MAPPINGS_MAX_ROWS,
+            build_mappings_filters(&q, from, to),
+        )
+    } else {
+        (
+            "events",
+            EXPORT_EVENTS_MAX_ROWS,
+            build_events_filters(&q, from, to),
+        )
     };
-    let (conditions, mut binds) = build_events_filters(&search_like, from_dt, to_dt, false);
-    let where_clause = if conditions.is_empty() {
+    let cursor = q.cursor.take();
+    let details = format!("format={format}, continuation={}", cursor.is_some());
+    helpers::audit(
+        db,
+        &auth,
+        if mappings {
+            "export_mappings"
+        } else {
+            "export_events"
+        },
+        None,
+        Some(&details),
+    )
+    .await;
+    let failure = |e: sqlx::Error| {
+        warn!(error=%e,"Export preparation failed");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error::INTERNAL_ERROR,
+            "Export query failed",
+        )
+        .with_request_id(&auth.request_id)
+    };
+    let stale = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            error::CONFLICT,
+            "Expired or mismatched export cursor. Restart the export.",
+        )
+        .with_request_id(&auth.request_id)
+    };
+    let mut tx = db.pool().begin().await.map_err(failure)?;
+    let revision:String=sqlx::query_scalar(
+      "SELECT e.version || CASE WHEN e.kind='mappings' THEN m.version ELSE '' END FROM export_revision e CROSS JOIN mapping_snapshot m WHERE e.kind=?")
+        .bind(kind).fetch_one(&mut *tx).await.map_err(failure)?;
+    let token = |offset: i64| {
+        format!(
+            "{}.{}",
+            offset,
+            trueid_common::db_auth::sha256_hex(&format!("{revision}:{kind}:{q:?}:{offset}"))
+        )
+    };
+    let offset = if let Some(cursor) = cursor {
+        let n = cursor
+            .split_once('.')
+            .and_then(|(n, _)| n.parse::<i64>().ok())
+            .ok_or_else(stale)?;
+        if n <= 0 || n % cap != 0 || cursor != token(n) {
+            return Err(stale());
+        }
+        n
+    } else {
+        0
+    };
+    let clause = if conditions.is_empty() {
         String::new()
     } else {
         format!("WHERE {}", conditions.join(" AND "))
     };
-
-    let count_sql = format!("SELECT COUNT(*) as c FROM events {where_clause}");
+    let table = if mappings { "mappings m" } else { "events" };
+    let count_sql = format!("SELECT COUNT(*) AS c FROM {table} {clause}");
     let total: i64 = apply_binds(sqlx::query(sqlx::AssertSqlSafe(count_sql.as_str())), &binds)
-        .fetch_one(db.pool())
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| {
-            warn!(error = %e, "Export events count query failed");
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error::INTERNAL_ERROR,
-                "Failed to count events for export",
-            )
-            .with_request_id(&auth.request_id)
-        })?
+        .map_err(failure)?
         .try_get("c")
-        .unwrap_or(0);
-
-    let truncated = total > EXPORT_EVENTS_MAX_ROWS;
-    let sql = format!(
-        "SELECT id, ip, user, source, timestamp, raw_data \
-         FROM events {where_clause} ORDER BY timestamp DESC LIMIT ?"
+        .map_err(failure)?;
+    let truncated = total - offset > cap;
+    let sql = if mappings {
+        format!("{MAPPING_SELECT} FROM mappings m LEFT JOIN subnets s ON m.subnet_id=s.id LEFT JOIN dns_cache d ON m.ip=d.ip {clause} ORDER BY m.last_seen_utc DESC,m.ip ASC LIMIT ? OFFSET ?")
+    } else {
+        format!("SELECT id,ip,user,source,timestamp,raw_data,windows_event_id,windows_record_id,event_kind,outcome,agent,source_time,received_at,source_status FROM events {clause} ORDER BY timestamp DESC,id DESC LIMIT ? OFFSET ?")
+    };
+    binds.extend([BindParam::I64(cap), BindParam::I64(offset)]);
+    let mut headers = HeaderMap::new();
+    let json = format == "json";
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(if json { "application/json" } else { "text/csv" }),
     );
-    binds.push(BindParam::I64(EXPORT_EVENTS_MAX_ROWS));
-    let rows = apply_binds(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), &binds)
-        .fetch_all(db.pool())
-        .await
-        .map_err(|e| {
-            warn!(error = %e, "Export events query failed");
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error::INTERNAL_ERROR,
-                "Failed to export events",
-            )
-            .with_request_id(&auth.request_id)
-        })?;
-
-    let mut data = Vec::with_capacity(rows.len());
-    for row in rows {
-        data.push(StoredEvent {
-            id: row.try_get("id").unwrap_or(0),
-            ip: row.try_get("ip").unwrap_or_default(),
-            user: row.try_get("user").unwrap_or_default(),
-            source: row.try_get("source").unwrap_or_default(),
-            timestamp: row.try_get("timestamp").unwrap_or_else(|_| Utc::now()),
-            raw_data: row.try_get("raw_data").unwrap_or_default(),
-        });
-    }
-
-    let details = format!("format={format}, filters={q:?}");
-    helpers::audit(db, &auth, "export_events", None, Some(&details)).await;
-
     let date = Utc::now().format("%Y%m%d").to_string();
-    if format == "json" {
-        let body = serde_json::to_string(&data).map_err(|e| {
-            warn!(error = %e, "Events JSON serialization failed");
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error::INTERNAL_ERROR,
-                "Failed to serialize events export",
-            )
-            .with_request_id(&auth.request_id)
-        })?;
-        return build_export_response(
-            "application/json",
-            &format!("trueid-events-{date}.json"),
-            body,
-            truncated,
-            &auth.request_id,
+    let suffix = if truncated {
+        "-partial"
+    } else if offset > 0 {
+        "-continuation"
+    } else {
+        ""
+    };
+    let attachment = format!("attachment; filename=\"trueid-{kind}-{date}{suffix}.{format}\"");
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_str(&attachment).map_err(|_| stale())?,
+    );
+    if truncated {
+        headers.insert("x-trueid-truncated", HeaderValue::from_static("true"));
+        headers.insert(
+            "x-trueid-next",
+            HeaderValue::from_str(&token(offset + cap)).map_err(|_| stale())?,
         );
     }
+    // Do not write an audit row while using the same single-connection pool for a read.
+    let (send, recv) = mpsc::channel(2);
+    let job = Export {
+        sql,
+        binds,
+        mappings,
+        json,
+    };
+    tokio::spawn(async move {
+        if let Err(e) = job.stream(tx, &send, EXPORT_SEND_TIMEOUT).await {
+            warn!(error=%e,"Export stream failed");
+            let _ = send
+                .send(Err(std::io::Error::other("Export interrupted")))
+                .await;
+        }
+    });
+    Ok((headers, Body::from_stream(ReceiverStream::new(recv))))
+}
 
-    let mut csv = String::from("id,ip,user,source,timestamp,raw_data\n");
-    for row in &data {
-        let line = format!(
-            "{},{},{},{},{},{}\n",
-            row.id,
-            csv_escape(&row.ip),
-            csv_escape(&row.user),
-            csv_escape(&row.source),
-            csv_escape(&row.timestamp.to_rfc3339()),
-            csv_escape(&row.raw_data),
-        );
-        csv.push_str(&line);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_export_releases_reader_before_consumer_resumes() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let tx = pool.begin().await.unwrap();
+        // One chunk fills the channel and the second must time out.
+        let job = Export {
+            sql: "SELECT column1 AS id, '10.0.0.1' AS ip, 'alice' AS user, 'Manual' AS source,
+                  '2026-01-01T00:00:00Z' AS timestamp, hex(zeroblob(35000)) AS raw_data,
+                  NULL AS windows_event_id, NULL AS windows_record_id, NULL AS event_kind,
+                  NULL AS outcome, NULL AS agent, NULL AS source_time, NULL AS received_at,
+                  NULL AS source_status FROM (VALUES (1), (2))"
+                .into(),
+            binds: vec![],
+            mappings: false,
+            json: true,
+        };
+        let (send, mut recv) = mpsc::channel(1);
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            job.stream(tx, &send, Duration::from_millis(50)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Export consumer stalled");
+        tokio::time::timeout(Duration::from_secs(5), pool.begin_with("BEGIN IMMEDIATE"))
+            .await
+            .unwrap()
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        assert!(recv.try_recv().unwrap().is_ok());
     }
-
-    build_export_response(
-        "text/csv",
-        &format!("trueid-events-{date}.csv"),
-        csv,
-        truncated,
-        &auth.request_id,
-    )
 }

@@ -16,7 +16,6 @@ use chrono::Utc;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,14 +23,16 @@ use tokio::sync::broadcast;
 use tokio::sync::RwLock;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
-use trueid_common::db::Db;
+use trueid_common::db::{Db, SourcePolicyUpdate, KEY_CHECK_HEADER, KEY_CHECK_MARKER};
 use trueid_common::live_event::LiveEvent;
 use trueid_common::model::{AdapterStatus, IdentityEvent, SourceType};
 
 /// Shared state for the engine admin API.
 #[derive(Clone)]
 pub struct EngineAdminState {
+    pub dev_mode: bool,
     pub db: Arc<Db>,
+    pub readiness: Arc<crate::readiness::Readiness>,
     pub vendors: Arc<HashMap<String, String>>,
     pub adapter_stats: Arc<RwLock<Vec<AdapterStatus>>>,
     /// Runtime config values cached in env at startup.
@@ -93,6 +94,7 @@ async fn service_token_guard(
 pub fn admin_router(state: EngineAdminState) -> Router {
     let public_routes = Router::new().route("/engine/metrics", get(metrics_handler));
     let protected_routes = Router::new()
+        .route("/engine/ready", get(ready))
         .route("/engine/status/stats", get(stats))
         .route("/engine/status/adapters", get(adapters_status))
         .route("/engine/status/agents", get(agents_list))
@@ -201,6 +203,8 @@ async fn sse_stream(State(s): State<EngineAdminState>) -> axum::response::Respon
             Event::default().event(live_event_kind(&event)).data(json),
         ))
     });
+    let stop = s.readiness.intake.clone();
+    let stream = stream.take_until(async move { stop.stopped().await });
     let counted = CountedSseStream {
         inner: Box::pin(stream),
     };
@@ -209,10 +213,44 @@ async fn sse_stream(State(s): State<EngineAdminState>) -> axum::response::Respon
         .into_response()
 }
 
+/// Independent of web startup. Always require the same token as admin operations.
+async fn ready(
+    State(s): State<EngineAdminState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    // The local Docker probe has no peer. Web additionally proves that
+    // both services loaded the same key before reporting public readiness.
+    let key_ok = match headers.get(KEY_CHECK_HEADER) {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|v| s.db.decrypt_config_value(v).ok())
+            .is_some_and(|text| text == KEY_CHECK_MARKER),
+        None => s.dev_mode || s.db.encryption_key_present().is_some(),
+    };
+    let ready = key_ok
+        && matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), s.db.check_ready()).await,
+            Ok(Ok(()))
+        )
+        && s.readiness.ready();
+    let (code, status) = if ready {
+        (StatusCode::OK, "ready")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not_ready")
+    };
+    (
+        code,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"status":status})),
+    )
+}
+
 /// Returns Prometheus metrics in text exposition format.
 async fn metrics_handler(State(s): State<EngineAdminState>) -> impl IntoResponse {
     let adapters = s.adapter_stats.read().await.clone();
-    let body = crate::metrics::generate_metrics(&adapters, s.db.pool(), s.start_time).await;
+    let mut body = crate::metrics::generate_metrics(&adapters, s.db.pool(), s.start_time).await;
+    crate::metrics::append_intake(&mut body, &s.readiness.intake.counts());
     (
         StatusCode::OK,
         [(
@@ -256,7 +294,8 @@ async fn stats(State(s): State<EngineAdminState>) -> Result<impl IntoResponse, S
 // ── E2: Adapter Status ──────────────────────────────────────
 
 async fn adapters_status(State(s): State<EngineAdminState>) -> impl IntoResponse {
-    let adapters = s.adapter_stats.read().await.clone();
+    let mut adapters = s.adapter_stats.read().await.clone();
+    s.readiness.annotate(&mut adapters);
     Json(serde_json::json!({ "adapters": adapters }))
 }
 
@@ -349,73 +388,46 @@ async fn set_ttl(
 
 // ── E7/E8: Source Priority ──────────────────────────────────
 
-#[derive(Serialize, Deserialize)]
-struct SourcePriorityEntry {
-    name: String,
-    priority: i64,
-    default_confidence: i64,
+fn policy_db_error(error: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    warn!(%error, "Source policy database operation failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error":"source policy unavailable"})),
+    )
 }
 
-#[derive(Serialize, Deserialize)]
-struct SourcePriorityResponse {
-    sources: Vec<SourcePriorityEntry>,
-}
-
-async fn get_source_priority(State(s): State<EngineAdminState>) -> impl IntoResponse {
-    let sources = vec![
-        SourcePriorityEntry {
-            name: "Radius".into(),
-            priority: s.db.get_config_i64("source_priority_radius", 3).await,
-            default_confidence: s.db.get_config_i64("default_confidence_radius", 100).await,
-        },
-        SourcePriorityEntry {
-            name: "AdLog".into(),
-            priority: s.db.get_config_i64("source_priority_adlog", 2).await,
-            default_confidence: s.db.get_config_i64("default_confidence_adlog", 90).await,
-        },
-        SourcePriorityEntry {
-            name: "DhcpLease".into(),
-            priority: s.db.get_config_i64("source_priority_dhcplease", 1).await,
-            default_confidence: s
-                .db
-                .get_config_i64("default_confidence_dhcplease", 60)
-                .await,
-        },
-        SourcePriorityEntry {
-            name: "Manual".into(),
-            priority: s.db.get_config_i64("source_priority_manual", 0).await,
-            default_confidence: s.db.get_config_i64("default_confidence_manual", 100).await,
-        },
-    ];
-    Json(SourcePriorityResponse { sources })
+async fn get_source_priority(
+    State(s): State<EngineAdminState>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    s.db.source_policy()
+        .await
+        .map(Json)
+        .map_err(policy_db_error)
 }
 
 async fn set_source_priority(
     State(s): State<EngineAdminState>,
-    Json(body): Json<SourcePriorityResponse>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    if body.sources.len() != 4 {
-        return Err((
+    let update = SourcePolicyUpdate::parse(body).map_err(|error| {
+        (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "exactly 4 sources required"})),
-        ));
-    }
-    for src in &body.sources {
-        if !(0..=10).contains(&src.priority) || !(0..=100).contains(&src.default_confidence) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": format!("invalid values for {}", src.name)})),
-            ));
-        }
-        let key_p = format!("source_priority_{}", src.name.to_lowercase());
-        let key_c = format!("default_confidence_{}", src.name.to_lowercase());
-        let _ = s.db.set_config(&key_p, &src.priority.to_string()).await;
-        let _ =
-            s.db.set_config(&key_c, &src.default_confidence.to_string())
-                .await;
-    }
-    info!("Source priority config updated");
-    Ok(Json(body))
+            Json(serde_json::json!({"error":error.to_string()})),
+        )
+    })?;
+    let saved = s
+        .db
+        .replace_source_policy(update)
+        .await
+        .map_err(policy_db_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error":"source policy changed, reload before saving"})),
+            )
+        })?;
+    info!(version = saved.version, "Source priority config updated");
+    Ok(Json(saved))
 }
 
 // ── E9: Manual Mapping ──────────────────────────────────────
@@ -444,7 +456,12 @@ async fn create_manual_mapping(
             Json(serde_json::json!({"error": "user must not be empty"})),
         ));
     }
-    let confidence = body.confidence_score.unwrap_or(100);
+    if body.confidence_score.is_some_and(|score| score > 100) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"confidence_score must be 0..100"})),
+        ));
+    }
     let vendor = body
         .mac
         .as_deref()
@@ -456,9 +473,9 @@ async fn create_manual_mapping(
         timestamp: Utc::now(),
         raw_data: format!("Manual mapping via admin API: ip={} user={}", ip, body.user),
         mac: body.mac.clone(),
-        confidence_score: confidence,
+        confidence_score: body.confidence_score.unwrap_or_default(),
     };
-    s.db.upsert_mapping(event, vendor.as_deref())
+    crate::publication::ingest(&s.db, &event, vendor.as_deref(), body.confidence_score)
         .await
         .map_err(|_| {
             (
@@ -523,19 +540,16 @@ async fn get_sycope_config(State(s): State<EngineAdminState>) -> impl IntoRespon
         .ok()
         .flatten()
         .unwrap_or_default();
-    let login = db
-        .get_config("sycope_login")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let pass_set = db
-        .get_config("sycope_pass")
-        .await
-        .ok()
-        .flatten()
-        .map(|p| !p.is_empty())
-        .unwrap_or(false);
+    let (Ok(login), Ok(password)) = (
+        db.get_config("sycope_login").await,
+        db.get_config("sycope_pass").await,
+    ) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "Sycope credentials unavailable"})),
+        )
+            .into_response();
+    };
     let lookup = db
         .get_config("sycope_lookup_name")
         .await
@@ -561,14 +575,15 @@ async fn get_sycope_config(State(s): State<EngineAdminState>) -> impl IntoRespon
     Json(serde_json::json!({
         "enabled": enabled,
         "sycope_host": host,
-        "sycope_login": login,
-        "sycope_pass_set": pass_set,
+        "sycope_login": login.unwrap_or_default(),
+        "sycope_pass_set": password.is_some_and(|p| !p.is_empty()),
         "lookup_name": lookup,
         "sync_interval_seconds": interval,
         "enable_event_index": evt_idx,
         "index_name": idx_name,
         "last_sync": sync,
     }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -665,15 +680,14 @@ async fn test_notification_channel(
     State(s): State<EngineAdminState>,
     Path(id): Path<i64>,
 ) -> impl IntoResponse {
-    let dispatcher =
-        crate::notifications::NotificationDispatcher::new(s.db.clone(), reqwest::Client::new());
+    let dispatcher = crate::notifications::NotificationDispatcher::new(s.db.clone());
     match dispatcher.send_test_channel(id).await {
         Ok(()) => Json(serde_json::json!({ "success": true })),
-        Err(e) => {
-            warn!(error = %e, channel_id = id, "Notification channel test failed");
+        Err(_) => {
+            warn!(channel_id = id, "Notification channel test failed");
             Json(serde_json::json!({
                 "success": false,
-                "error": e.to_string()
+                "error": "Channel unavailable. Check its configuration, encryption key and destination."
             }))
         }
     }
@@ -685,9 +699,16 @@ async fn test_notification_channel(
 /// Returns: JSON array of per-policy execution results.
 async fn run_retention_now(State(s): State<EngineAdminState>) -> impl IntoResponse {
     let executor = crate::retention::RetentionExecutor::from_db(s.db.as_ref()).await;
-    Json(serde_json::json!({
-        "results": executor.run_all().await
-    }))
+    match executor.run_all().await {
+        Some(results) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"results": results})),
+        ),
+        None => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error":"retention already running"})),
+        ),
+    }
 }
 
 /// Runs one report schedule immediately and delivers via configured channels.
@@ -730,7 +751,9 @@ mod tests {
     fn test_state(db: Arc<Db>, service_token: Option<&str>) -> EngineAdminState {
         let (live_tx, _) = tokio::sync::broadcast::channel::<LiveEvent>(16);
         EngineAdminState {
+            dev_mode: true,
             db,
+            readiness: Arc::default(),
             vendors: Arc::new(HashMap::new()),
             adapter_stats: Arc::new(RwLock::new(vec![])),
             runtime_env: Arc::new(RuntimeEnv {
@@ -757,6 +780,25 @@ mod tests {
     async fn body_json(resp: axum::http::Response<Body>) -> serde_json::Value {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unreadable_sycope_password_is_not_reported_as_unset() {
+        let db = Arc::new(init_db("sqlite::memory:").await.unwrap());
+        sqlx::query(
+            "INSERT OR REPLACE INTO config(key,value) VALUES ('sycope_pass','enc:private')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let response = get_sycope_config(State(test_state(db, None)))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({"error": "Sycope credentials unavailable"})
+        );
     }
 
     // ── Phase 2: service token guard ──
@@ -948,6 +990,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_entry_returns_the_actual_owner_without_refreshing_it() {
+        let db = Arc::new(init_db("sqlite::memory:").await.unwrap());
+        let seen = Utc::now() - chrono::Duration::minutes(1);
+        db.upsert_mapping(
+            IdentityEvent {
+                ip: "192.0.2.55".parse().unwrap(),
+                user: "zoe".into(),
+                source: SourceType::Radius,
+                timestamp: seen,
+                raw_data: String::new(),
+                mac: None,
+                confidence_score: 83,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let app = admin_router(test_state(db.clone(), None));
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/engine/mappings")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"ip":"192.0.2.55","user":"amy","mac":"00:00:00:00:00:11"}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let mapping = body_json(response).await;
+        assert_eq!(mapping["selected_user"], "zoe");
+        let notification: String =
+            sqlx::query_scalar("SELECT payload FROM publication_outbox WHERE destination='sse'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert!(notification.contains("ip_user_change"));
+        assert_eq!(mapping["last_seen"], serde_json::json!(seen));
+        assert_eq!(mapping["confidence_score"], 83);
+        assert!(mapping["mac"].is_null());
+        assert_eq!(mapping["current_users"], serde_json::json!(["amy", "zoe"]));
+        assert_eq!(
+            db.get_events_for_ip("192.0.2.55", 10).await.unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn test_delete_mapping() {
         let db = Arc::new(init_db("sqlite::memory:").await.unwrap());
         let event = IdentityEvent {
@@ -1056,6 +1145,156 @@ mod tests {
 
     // ── Phase 2: source priority config ──
 
+    async fn policy_request(
+        app: &Router,
+        body: Option<serde_json::Value>,
+        status: StatusCode,
+    ) -> serde_json::Value {
+        let req = HttpRequest::builder()
+            .method(if body.is_some() { "PUT" } else { "GET" })
+            .uri("/engine/config/source-priority")
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status);
+        body_json(resp).await
+    }
+
+    #[tokio::test]
+    async fn source_priority_put_controls_manual_entry_and_existing_sessions() {
+        let db = Arc::new(init_db("sqlite::memory:").await.unwrap());
+        let app = admin_router(test_state(db.clone(), None));
+        let original = policy_request(&app, None, StatusCode::OK).await;
+        let mut legacy = serde_json::json!({"sources":original["sources"]});
+        legacy["sources"][3]["priority"] = 9.into();
+        legacy["sources"][3]["default_confidence"] = 71.into();
+        policy_request(&app, Some(legacy), StatusCode::OK).await;
+        let ip = "192.0.2.90";
+        db.upsert_mapping(
+            IdentityEvent {
+                source: SourceType::Radius,
+                ip: ip.parse().unwrap(),
+                user: "radius".into(),
+                timestamp: Utc::now(),
+                raw_data: String::new(),
+                mac: None,
+                confidence_score: 83,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let post = |body: serde_json::Value| {
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/engine/mappings")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({"ip":ip,"user":"manual"})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let data = body_json(resp).await;
+        assert_eq!(data["selected_user"], "manual");
+        assert_eq!(data["confidence_score"], 71);
+        let resp = app
+            .clone()
+            .oneshot(post(
+                serde_json::json!({"ip":"192.0.2.91","user":"override","confidence_score":45}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(body_json(resp).await["confidence_score"], 45);
+        let invalid = post(serde_json::json!({"ip":ip,"user":"invalid","confidence_score":101}));
+        assert_eq!(
+            app.clone().oneshot(invalid).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        policy_request(
+            &app,
+            Some(serde_json::json!({"sources":original["sources"]})),
+            StatusCode::OK,
+        )
+        .await;
+        let winner = db.get_mapping(ip).await.unwrap().unwrap();
+        assert_eq!(winner.selected_user.as_deref(), Some("radius"));
+        assert_eq!(winner.confidence_score, 83);
+        assert_eq!(db.get_events_for_ip(ip, 10).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn source_priority_rejects_malformed_and_partially_written_policies() {
+        let db = Arc::new(init_db("sqlite::memory:").await.unwrap());
+        let app = admin_router(test_state(db.clone(), None));
+        let original = policy_request(&app, None, StatusCode::OK).await;
+        let mut valid = original.clone();
+        valid["sources"][0]["priority"] = 10.into();
+        valid["sources"][0]["default_confidence"] = 42.into();
+        for (path, value) in [
+            ("/sources/3/priority", 11.into()),
+            ("/sources/3/priority", (-1).into()),
+            ("/sources/3/default_confidence", 101.into()),
+            ("/sources/3/name", "Radius".into()),
+            ("/sources/3/name", "typo".into()),
+            ("/sources/3/name", "VpnFortinet".into()),
+            (
+                "/sources",
+                serde_json::json!(&valid["sources"].as_array().unwrap()[..3]),
+            ),
+            ("/vpn/2/name", "vpn_anyconnect".into()),
+            ("/vpn/2/name", "Manual".into()),
+            ("/vpn/2/priority", 1.5.into()),
+            ("/vpn", serde_json::json!([])),
+            ("/vpn", serde_json::Value::Null),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            policy_request(&app, Some(bad), StatusCode::BAD_REQUEST).await;
+            assert_eq!(policy_request(&app, None, StatusCode::OK).await, original);
+        }
+        sqlx::query(
+            "CREATE TRIGGER reject_final_write BEFORE UPDATE ON config
+            WHEN NEW.key = 'default_confidence_vpn_fortinet'
+            BEGIN SELECT RAISE(ABORT, 'unwritable'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        policy_request(&app, Some(valid), StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert_eq!(policy_request(&app, None, StatusCode::OK).await, original);
+        sqlx::query("DELETE FROM config WHERE key='source_priority_radius'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        policy_request(&app, None, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    #[tokio::test]
+    async fn source_priority_legacy_updates_preserve_vpn_and_stale_edits_fail() {
+        let db = Arc::new(init_db("sqlite::memory:").await.unwrap());
+        let app = admin_router(test_state(db, None));
+        let mut policy = policy_request(&app, None, StatusCode::OK).await;
+        policy["vpn"][2]["priority"] = 10.into();
+        policy["vpn"][2]["default_confidence"] = 0.into();
+        policy["sources"].as_array_mut().unwrap().reverse();
+        let saved = policy_request(&app, Some(policy.clone()), StatusCode::OK).await;
+        assert_eq!(saved["version"], 2);
+        assert_eq!(saved["vpn"], policy["vpn"]);
+        policy_request(&app, Some(policy), StatusCode::CONFLICT).await;
+        assert_eq!(policy_request(&app, None, StatusCode::OK).await, saved);
+        let mut legacy = serde_json::json!({"sources":saved["sources"]});
+        legacy["sources"][3]["priority"] = 9.into();
+        let res = policy_request(&app, Some(legacy), StatusCode::OK).await;
+        assert_eq!(res["vpn"], saved["vpn"]);
+        assert_eq!(res["sources"][3]["priority"], 9);
+        assert_eq!(res["version"], 3);
+    }
+
     #[tokio::test]
     async fn test_source_priority_get_defaults() {
         let db = Arc::new(init_db("sqlite::memory:").await.unwrap());
@@ -1093,7 +1332,9 @@ mod tests {
 
     fn sse_admin_state(db: Arc<Db>, live_tx: broadcast::Sender<LiveEvent>) -> EngineAdminState {
         EngineAdminState {
+            dev_mode: true,
             db,
+            readiness: Arc::default(),
             vendors: Arc::new(HashMap::new()),
             adapter_stats: Arc::new(RwLock::new(vec![])),
             runtime_env: Arc::new(RuntimeEnv {
@@ -1190,6 +1431,8 @@ mod tests {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             tx.send(LiveEvent::MappingUpdate {
+                delivery_id: "test".into(),
+                event_id: Some(1),
                 ip: "10.0.0.1".to_string(),
                 user: "alice".to_string(),
                 mac: Some("AA:BB:CC:DD:EE:FF".to_string()),
@@ -1240,6 +1483,8 @@ mod tests {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             tx.send(LiveEvent::MappingUpdate {
+                delivery_id: "test".into(),
+                event_id: Some(1),
                 ip: "10.0.0.1".to_string(),
                 user: "alice".to_string(),
                 mac: None,
@@ -1248,6 +1493,8 @@ mod tests {
             })
             .expect("mapping send");
             tx.send(LiveEvent::ConflictDetected {
+                delivery_id: "test".into(),
+                event_id: Some(1),
                 id: 1,
                 conflict_type: "ip_user_change".to_string(),
                 severity: "warning".to_string(),
@@ -1258,6 +1505,8 @@ mod tests {
             })
             .expect("conflict send");
             tx.send(LiveEvent::AlertFired {
+                delivery_id: "test".into(),
+                event_id: Some(1),
                 rule_name: "test-rule".to_string(),
                 rule_type: "ip_conflict".to_string(),
                 severity: "critical".to_string(),

@@ -8,6 +8,15 @@ function escapeHtml(v) {
           .replace(/'/g, '&#039;');
       }
 
+      // Show the selected owner first, without changing the API's session list.
+      function mappingUsers(item) {
+        if (item.is_active === false) return [];
+        var users = Array.isArray(item.current_users) ? item.current_users : [];
+        var selected = item.selected_user || (users.length ? users[0] : item.user);
+        if (!selected) return users;
+        return [selected].concat(users.filter(function (name) { return name !== selected; }));
+      }
+
       function escJs(v) {
         if (v === null || v === undefined) return '';
         return String(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'");

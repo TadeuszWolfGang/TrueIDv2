@@ -163,8 +163,19 @@ var currentUser = null;
         setTimeout(function () { toast.remove(); }, 5000);
       }
 
+      var mappingNoticeTimer = null;
+      var mappingNoticeCount = 0;
       function handleMappingUpdate(data) {
-        showLiveIndicator('mapping', (data.ip || '-') + ' -> ' + (data.user || '-'));
+        mappingNoticeCount++;
+        if (mappingNoticeTimer === null) {
+          mappingNoticeTimer = setTimeout(function () {
+            showLiveIndicator('mapping', mappingNoticeCount === 1
+              ? (data.ip || '-') + ' -> ' + (data.user || '-')
+              : mappingNoticeCount + ' mapping updates');
+            mappingNoticeCount = 0;
+            mappingNoticeTimer = null;
+          }, 120);
+        }
         if (activeTab === 'mappings') loadMappings(mappingsCurrentPage);
       }
 
@@ -360,7 +371,6 @@ var currentUser = null;
         if (name === 'mappings') {
           if (!tabLoaded.mappings) {
             tabLoaded.mappings = true;
-            loadMappingsStats();
             loadMappings(1);
           }
           clearTabTimers();

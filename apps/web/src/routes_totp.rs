@@ -3,7 +3,7 @@
 use axum::{http::StatusCode, response::IntoResponse, Json};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use totp_rs::{Secret, TOTP};
+use totp_rs::{Secret, Totp};
 use tracing::warn;
 
 use crate::error::{self, ApiError};
@@ -75,7 +75,15 @@ pub(crate) async fn setup(
         )
         .with_request_id(&auth.request_id)
     })?;
-    let qr_base64 = totp.get_qr_base64().map_err(|e| {
+    let otpauth_url = totp.to_url().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error::INTERNAL_ERROR,
+            "Failed to generate TOTP enrollment URL",
+        )
+        .with_request_id(&auth.request_id)
+    })?;
+    let qr_base64 = totp.to_qr_base64().map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             error::INTERNAL_ERROR,
@@ -114,7 +122,7 @@ pub(crate) async fn setup(
     Ok(Json(TotpSetupResponse {
         secret: secret_encoded,
         qr_code: format!("data:image/png;base64,{qr_base64}"),
-        otpauth_url: totp.get_url(),
+        otpauth_url,
     }))
 }
 
@@ -416,7 +424,7 @@ pub(crate) async fn verify_user_totp_or_backup(
 ///
 /// Parameters: `secret_base32` - base32 secret, `username` - account name.
 /// Returns: configured TOTP object.
-fn build_totp(secret_base32: &str, username: &str) -> anyhow::Result<TOTP> {
+fn build_totp(secret_base32: &str, username: &str) -> anyhow::Result<Totp> {
     let secret = Secret::try_from_base32(secret_base32)
         .map_err(|e| anyhow::anyhow!("invalid secret: {e}"))?;
     totp_rs::Builder::new()

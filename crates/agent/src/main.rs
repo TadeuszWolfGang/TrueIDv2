@@ -5,17 +5,13 @@
 //!   uninstall  Remove the Windows Service
 //!   run        Run interactively (console / debug mode)
 
-mod collector;
-mod config;
-mod heartbeat;
-mod service;
-mod tls;
-mod transport;
-
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use config::{resolve_hostname, AgentMode};
-use std::path::PathBuf;
+use net_identity_agent::config::{self, resolve_hostname, AgentMode};
+use net_identity_agent::transport::{syslog, tls_sender, tls_sender::SenderStats};
+use net_identity_agent::{heartbeat, service, tls};
+use net_identity_agent::{spool::Spool, transport::buffer::Frame};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -23,8 +19,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[cfg(windows)]
-use crate::collector::{ad_events, dhcp_events};
-use crate::transport::{syslog, tls_sender::SenderStats};
+use net_identity_agent::collector::{self, ad_events, dhcp_events};
 
 #[derive(Parser)]
 #[command(name = "net-identity-agent", version, about = "TrueID Identity Agent")]
@@ -60,7 +55,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
     // rustls 0.23 requires an explicit process-wide crypto provider selection
     // when auto-detection is not available from enabled crate features.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = Cli::parse();
 
@@ -78,7 +73,7 @@ async fn main() -> Result<()> {
 ///
 /// Parameters: `config_path` - path to config.toml, `dry_run` - print only.
 /// Returns: `Ok(())` on clean shutdown or an error.
-async fn run_agent(config_path: &PathBuf, dry_run: bool) -> Result<()> {
+async fn run_agent(config_path: &Path, dry_run: bool) -> Result<()> {
     let cfg = config::load_config(config_path)?;
     let hostname = resolve_hostname(cfg.agent.hostname.as_deref());
     info!(hostname = %hostname, mode = ?cfg.agent.mode, "Starting agent");
@@ -95,121 +90,190 @@ async fn run_agent(config_path: &PathBuf, dry_run: bool) -> Result<()> {
         &cfg.tls.client_key,
     )?;
 
-    let stats = Arc::new(SenderStats::new());
-
-    // Create per-mode sender channels and spawn TLS senders.
-    let ad_tx = if cfg.agent.mode == AgentMode::Ad || cfg.agent.mode == AgentMode::Both {
+    let stats = Arc::new(SenderStats::new(cfg.agent.buffer_size));
+    let path = cfg
+        .agent
+        .queue_path
+        .clone()
+        .unwrap_or_else(|| config_path.with_extension("queue.sqlite3"));
+    let scope = serde_json::to_string(&(
+        &hostname,
+        &cfg.target.server,
+        cfg.target.ad_port,
+        cfg.target.dhcp_port,
+        format!("{:?}", cfg.agent.mode),
+        &cfg.agent.dhcp_audit_dir,
+    ))?;
+    let spool = Spool::open(&path, &scope).await?;
+    let restored = spool.pending().await?;
+    #[cfg(windows)]
+    let watermark = spool.watermark().await?;
+    anyhow::ensure!(
+        restored.len() <= cfg.agent.buffer_size,
+        "queue has {} pending events, restore the previous buffer_size until drained",
+        restored.len()
+    );
+    info!(queue=%path.display(),restored=restored.len(),"Opened durable agent queue");
+    let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
+    let mut sender = |port| {
         let (tx, rx) = mpsc::channel(cfg.agent.buffer_size);
-        let c = connector.clone();
-        let s = cfg.target.server.clone();
-        let st = Arc::clone(&stats);
-        let bs = cfg.connection.reconnect_interval_secs;
-        let cap = cfg.agent.buffer_size;
-        tokio::spawn(async move {
-            tls_sender::run_sender(c, s, cfg.target.ad_port, rx, cap, &st, bs).await;
-        });
-        Some(tx)
-    } else {
-        None
+        tasks.spawn(tls_sender::run_sender(
+            connector.clone(),
+            cfg.target.server.clone(),
+            port,
+            rx,
+            cfg.connection.reconnect_interval_secs,
+            Some(spool.clone()),
+        ));
+        tx
     };
+    let ad_tx = (cfg.agent.mode != AgentMode::Dhcp).then(|| sender(cfg.target.ad_port));
+    let dhcp_tx = (cfg.agent.mode != AgentMode::Ad).then(|| sender(cfg.target.dhcp_port));
 
-    let dhcp_tx = if cfg.agent.mode == AgentMode::Dhcp || cfg.agent.mode == AgentMode::Both {
-        let (tx, rx) = mpsc::channel(cfg.agent.buffer_size);
-        let c = connector.clone();
-        let s = cfg.target.server.clone();
-        let st = Arc::clone(&stats);
-        let bs = cfg.connection.reconnect_interval_secs;
-        let cap = cfg.agent.buffer_size;
-        tokio::spawn(async move {
-            tls_sender::run_sender(c, s, cfg.target.dhcp_port, rx, cap, &st, bs).await;
-        });
-        Some(tx)
-    } else {
-        None
-    };
-
-    // Spawn heartbeat.
-    if let Some(ref tx) = ad_tx.as_ref().or(dhcp_tx.as_ref()) {
-        let htx = (*tx).clone();
-        let hhost = hostname.clone();
-        let hstats = Arc::clone(&stats);
-        tokio::spawn(async move {
-            heartbeat::run_heartbeat(hhost, htx, &hstats, Duration::from_secs(60)).await;
-        });
+    // Queue older deliveries before letting either source advance its cursor.
+    for (feed, message) in restored {
+        let tx = if feed == "ad" { &ad_tx } else { &dhcp_tx };
+        let ticket = stats.try_admit().context("missing replay capacity")?;
+        tx.as_ref()
+            .context("disabled feed has pending deliveries")?
+            .send(Frame::observation(message, ticket))
+            .await
+            .context("replay channel closed")?;
     }
 
-    // Subscribe to event logs (Windows only).
     #[cfg(windows)]
-    {
-        use tokio::sync::mpsc as tokio_mpsc;
-
-        if let Some(ref ad_sender) = ad_tx {
-            let (raw_tx, mut raw_rx) = tokio_mpsc::unbounded_channel::<String>();
-            let hn = hostname.clone();
-            let sender = ad_sender.clone();
-            tokio::spawn(async move {
-                while let Some(xml) = raw_rx.recv().await {
-                    match ad_events::parse_ad_xml(&xml) {
-                        Ok(ev) => {
-                            let payload = syslog::format_ad_event(
-                                &hn,
-                                &ev.user,
-                                &ev.ip,
-                                &ev.port,
-                                ev.event_id,
-                                &ev.status,
-                            );
-                            let frame = syslog::frame_octet_counting(&payload);
-                            let _ = sender.send(frame).await;
-                        }
-                        Err(err) => warn!(error = %err, "Failed to parse AD event"),
-                    }
-                }
-            });
-            let query = r#"<QueryList><Query Id="0" Path="Security"><Select Path="Security">*[System[(EventID=4768 or EventID=4769 or EventID=4770 or EventID=4624 or EventID=4625)]]</Select></Query></QueryList>"#;
-            collector::evtlog::subscribe("Security", query, raw_tx)?;
-        }
-
-        if let Some(ref dhcp_sender) = dhcp_tx {
-            let (raw_tx, mut raw_rx) = tokio_mpsc::unbounded_channel::<String>();
-            let hn = hostname.clone();
-            let sender = dhcp_sender.clone();
-            tokio::spawn(async move {
-                while let Some(xml) = raw_rx.recv().await {
-                    match dhcp_events::parse_dhcp_xml(&xml) {
-                        Ok(ev) => {
-                            let payload = syslog::format_dhcp_event(
-                                &hn,
-                                &ev.ip,
-                                &ev.mac,
-                                &ev.hostname,
-                                ev.lease_duration,
-                            );
-                            let frame = syslog::frame_octet_counting(&payload);
-                            let _ = sender.send(frame).await;
-                        }
-                        Err(err) => warn!(error = %err, "Failed to parse DHCP event"),
-                    }
-                }
-            });
-            let query = r#"<QueryList><Query Id="0" Path="Microsoft-Windows-DHCP-Server/Operational"><Select Path="Microsoft-Windows-DHCP-Server/Operational">*[System[(EventID=10 or EventID=11 or EventID=12 or EventID=15)]]</Select></Query></QueryList>"#;
-            collector::evtlog::subscribe(
+    let mut subscriptions = Vec::new();
+    #[cfg(windows)]
+    let startup:Result<()> = async {
+        for (feed, channel, query, tx) in [
+            (
+                "ad",
+                "Security",
+                r#"<QueryList><Query Id="0" Path="Security"><Select Path="Security">*[System[(EventID=4768 or EventID=4769 or EventID=4770 or EventID=4624 or EventID=4625)]]</Select></Query></QueryList>"#,
+                ad_tx.as_ref(),
+            ),
+            (
+                "dhcp",
                 "Microsoft-Windows-DHCP-Server/Operational",
+                r#"<QueryList><Query Id="0" Path="Microsoft-Windows-DHCP-Server/Operational"><Select Path="Microsoft-Windows-DHCP-Server/Operational">*[System[(EventID=10 or EventID=11 or EventID=12 or EventID=15)]]</Select></Query></QueryList>"#,
+                dhcp_tx.as_ref(),
+            ),
+        ] {
+            let Some(tx) = tx else { continue };
+            if feed == "dhcp" {
+                if let Some(dir) = &cfg.agent.dhcp_audit_dir {
+                    let reader = collector::dhcp_audit::start(
+                        dir.clone(),
+                        hostname.clone(),
+                        tx.clone(),
+                        stats.clone(),
+                        spool.clone(),
+                    )
+                    .await?;
+                    tasks.spawn(async move {
+                        reader.await?;
+                        anyhow::bail!("DHCP audit reader stopped unexpectedly")
+                    });
+                    continue;
+                }
+            }
+            let bookmark = match spool.cursor(channel).await? {
+                Some(cursor) => String::from_utf8(cursor)?,
+                None => {
+                    let initial = collector::evtlog::latest_bookmark(channel, query)?;
+                    spool.stage(feed, channel, initial.as_bytes(), &[]).await?;
+                    initial
+                }
+            };
+            let (raw_tx, mut raw_rx) = mpsc::channel(
+                cfg.agent
+                    .buffer_size
+                    .min(net_identity_agent::transport::buffer::MAX_RAW_SLOTS),
+            );
+            let hn = hostname.clone();
+            let aliases = cfg.agent.ad_aliases.clone();
+            let store = spool.clone();
+            let tx = tx.clone();
+            subscriptions.push(collector::evtlog::subscribe(
+                channel,
                 query,
                 raw_tx,
-            )?;
+                stats.clone(),
+                Some(&bookmark),
+            )?);
+            tasks.spawn(async move {
+                while let Some((xml, ticket, position)) = raw_rx.recv().await {
+                    let parsed = if feed == "ad" {
+                        ad_events::parse_ad_xml_with_aliases(&xml, &aliases)
+                            .map(|ev| syslog::ad_observation(&hn, ev))
+                    } else {
+                        dhcp_events::parse_dhcp_xml(&xml)
+                            .map(|ev| syslog::dhcp_observation(&hn, ev))
+                    };
+                    match parsed.and_then(syslog::windows_frame) {
+                        Ok(message) => {
+                            let frame = Frame::observation(message, ticket);
+                            store
+                                .stage(
+                                    feed,
+                                    channel,
+                                    position.as_bytes(),
+                                    std::slice::from_ref(&frame),
+                                )
+                                .await?;
+                            tx.send(frame).await.context("event sender stopped")?;
+                        }
+                        Err(err) => {
+                            warn!(channel,error=%err,"Invalid Windows record");
+                            store.stage(feed, channel, position.as_bytes(), &[]).await?;
+                        }
+                    }
+                }
+                anyhow::bail!("{channel} subscription stopped unexpectedly")
+            });
+        }
+        Ok(())
+    }.await;
+    #[cfg(windows)]
+    if let Err(error) = startup {
+        tracing::error!(%error, "Cannot reopen event source, draining saved deliveries before stopping");
+        while spool.awaiting_receipts(watermark).await? {
+            tokio::select! {
+                stop=tokio::signal::ctrl_c()=> {stop?;break;}
+                result=tasks.join_next()=> {
+                    let worker=result.context("no agent workers")??;
+                    worker?;
+                    break;
+                }
+                _=tokio::time::sleep(Duration::from_millis(250))=>{}
+            }
+        }
+        return Err(error);
+    }
+    #[cfg(not(windows))]
+    warn!("Windows collectors unavailable on this platform");
+
+    // The first heartbeat now follows durable initialization of all cursors.
+    if let Some(tx) = ad_tx.as_ref().or(dhcp_tx.as_ref()) {
+        let htx = tx.clone();
+        let hstats = stats.clone();
+        tasks.spawn(async move {
+            heartbeat::run_heartbeat(hostname, htx, &hstats, Duration::from_secs(60)).await;
+            anyhow::bail!("Heartbeat stopped unexpectedly")
+        });
+    }
+    info!("Agent running — press Ctrl+C to stop");
+    tokio::select! {
+        stop=tokio::signal::ctrl_c()=>stop?,
+        result=tasks.join_next()=>{
+            let worker = result.context("no agent workers")??;
+            worker?;
+            anyhow::bail!("Agent worker stopped unexpectedly");
         }
     }
-
-    #[cfg(not(windows))]
-    {
-        warn!("Event Log subscription not available on this platform");
-        warn!("Agent will idle — use --dry-run for testing parsers");
-    }
-
-    info!("Agent running — press Ctrl+C to stop");
-    tokio::signal::ctrl_c().await?;
-    info!("Shutting down...");
+    #[cfg(windows)]
+    drop(subscriptions);
+    info!(counters=?stats.snapshot(),"Stopping agent, saved deliveries resume on restart");
     Ok(())
 }
 
@@ -261,5 +325,3 @@ mod tests {
         assert!(matches!(cli.command, Commands::Service));
     }
 }
-
-use crate::transport::tls_sender;

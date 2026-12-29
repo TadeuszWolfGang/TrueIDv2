@@ -950,7 +950,7 @@
           <input id="ldap-filter" class="setting-input">
         </div>
         <div class="setting-row">
-          <div class="setting-label"><span class="setting-title">Sync Interval (seconds)</span></div>
+          <div class="setting-label"><span class="setting-title">Preferred interval (seconds)</span></div>
           <input id="ldap-interval" class="setting-input" type="number" min="60">
         </div>
         <div class="csp-static-064">
@@ -1027,16 +1027,17 @@
     <div id="tab-sycope" hidden>
       <h1>TrueID :: Sycope Integration</h1>
       <p class="section-desc">
-        Reference/example integration. CSV Lookup enrichment is the primary validated path.
-        Custom Index injection depends on Sycope appliance support.
+        These reference settings are saved in TrueID. The external connector reads
+        <code>integrations/sycope/config.json</code> independently. Editing this form
+        does not start the connector or change its schedule.
       </p>
       <div class="panel">
 
 
         <div class="setting-row">
           <div class="setting-label">
-            <span class="setting-title">Enable Sycope Sync</span>
-            <span class="setting-desc">Push identity data to Sycope for NetFlow enrichment</span>
+            <span class="setting-title">Sync preference</span>
+            <span class="setting-desc">Saved in this panel only</span>
           </div>
           <label class="toggle">
             <input type="checkbox" id="sycope-enabled">
@@ -1082,10 +1083,10 @@
 
         <div class="setting-row">
           <div class="setting-label">
-            <span class="setting-title">Test Connection</span>
-            <span class="setting-desc">Verify credentials and network connectivity</span>
+            <span class="setting-title">Check saved fields</span>
+            <span class="setting-desc">Check that host, username and a saved password are present. No network test.</span>
           </div>
-          <button class="btn" id="test-btn">Test Connection</button>
+          <button class="btn" id="test-btn">Check saved fields</button>
         </div>
 
         <div id="test-result" hidden class="csp-static-067"></div>
@@ -1126,12 +1127,12 @@
         <p class="section-desc">
           Optional and appliance-dependent. Auth and mapping change events are injected into a Sycope
           Custom Index only when the appliance/API supports it; otherwise Pattern B is auto-disabled
-          at runtime and Pattern A continues in lookup-only mode.
+          for the run. The connector reports an error if the requested index is unavailable.
         </p>
 
         <div class="setting-row">
           <div class="setting-label">
-            <span class="setting-title">Enable Event Index</span>
+            <span class="setting-title">Event index preference</span>
             <span class="setting-desc">Inject auth events to custom Sycope index</span>
           </div>
           <label class="toggle">
@@ -1152,7 +1153,7 @@
         <div class="setting-divider"></div>
 
 
-        <h2 class="section-title">Sync Status</h2>
+        <h2 class="section-title">External connector status</h2>
         <div id="sync-status" class="sync-status-box">Loading...</div>
 
       </div>

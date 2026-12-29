@@ -17,10 +17,13 @@ pub enum SourceType {
     /// Manually entered records.
     Manual,
     /// Cisco AnyConnect VPN session logs.
+    #[serde(alias = "vpn_anyconnect")]
     VpnAnyConnect,
     /// Palo Alto GlobalProtect VPN session logs.
+    #[serde(alias = "vpn_globalprotect")]
     VpnGlobalProtect,
     /// Fortinet SSL-VPN session logs.
+    #[serde(alias = "vpn_fortinet")]
     VpnFortinet,
 }
 
@@ -52,7 +55,10 @@ pub struct DeviceMapping {
     pub ip: String,
     /// Optional MAC address.
     pub mac: Option<String>,
-    /// Users currently associated with the device.
+    /// Selected session owner. Inactive mappings have no current owner.
+    #[serde(default)]
+    pub selected_user: Option<String>,
+    /// All active users, sorted by name independently of the selected owner.
     pub current_users: Vec<String>,
     /// Last time the device was seen.
     pub last_seen: DateTime<Utc>,
@@ -123,36 +129,33 @@ impl DeviceMapping {
         let confidence: i64 = row.try_get("confidence")?;
         let is_active: bool = row.try_get("is_active")?;
         let vendor: Option<String> = row.try_get("vendor")?;
-        let subnet_id: Option<i64> = row.try_get("subnet_id").ok();
-        let subnet_name: Option<String> = row.try_get("subnet_name").ok();
-        let hostname: Option<String> = row.try_get("hostname").ok();
-        let device_type: Option<String> = row.try_get("device_type").ok();
+        // Decode SQL NULL as Option<T> before handling absent projection
+        // columns. SQLite's scalar readers can otherwise return 0 or "".
+        let subnet_id: Option<i64> = row.try_get("subnet_id").ok().flatten();
+        let subnet_name: Option<String> = row.try_get("subnet_name").ok().flatten();
+        let hostname: Option<String> = row.try_get("hostname").ok().flatten();
+        let device_type: Option<String> = row.try_get("device_type").ok().flatten();
         let multi_user: bool = row.try_get("multi_user").unwrap_or(false);
         let session_users_raw: Option<String> = row.try_get("session_users").ok().flatten();
         let group_names_raw: Option<String> = row.try_get("group_names").ok().flatten();
-        let country_code: Option<String> = row.try_get("country_code").ok();
-        let city: Option<String> = row.try_get("city").ok();
+        let country_code: Option<String> = row.try_get("country_code").ok().flatten();
+        let city: Option<String> = row.try_get("city").ok().flatten();
         let tags_raw: Option<String> = row.try_get("ip_tags_csv").ok().flatten();
-        let current_users = match session_users_raw {
-            Some(ref csv) if !csv.is_empty() => csv
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>(),
-            _ => vec![user.clone()],
-        };
-        let groups = group_names_raw.and_then(|csv| {
-            let parsed = csv
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>();
-            if parsed.is_empty() {
-                None
-            } else {
-                Some(parsed)
+        let mut current_users: Vec<String> = match session_users_raw {
+            Some(json) if is_active => {
+                serde_json::from_str(&json).map_err(|e| sqlx::Error::Decode(Box::new(e)))?
             }
-        });
+            _ => Vec::new(),
+        };
+        if is_active && current_users.is_empty() {
+            current_users.push(user.clone());
+        }
+        current_users.sort_unstable();
+        let groups = group_names_raw
+            .map(|json| serde_json::from_str::<Vec<String>>(&json))
+            .transpose()
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?
+            .filter(|names| !names.is_empty());
         let tags = tags_raw
             .map(|csv| {
                 csv.split(',')
@@ -179,6 +182,7 @@ impl DeviceMapping {
         Ok(Self {
             ip,
             mac,
+            selected_user: is_active.then_some(user),
             current_users,
             last_seen,
             source: source_from_str(&source),
@@ -213,6 +217,22 @@ pub struct StoredEvent {
     pub timestamp: DateTime<Utc>,
     /// Raw source payload.
     pub raw_data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_status: Option<String>,
 }
 
 /// Agent heartbeat information from the agents table.
@@ -254,16 +274,21 @@ pub struct AdapterStatus {
 /// Parameters: `value` - source string from storage.
 /// Returns: parsed `SourceType` or `Manual` for unknown values.
 pub fn source_from_str(value: &str) -> SourceType {
-    match value {
+    parse_source(value).unwrap_or(SourceType::Manual)
+}
+
+/// Only stored source names and their public API equivalents are accepted on import.
+pub fn parse_source(value: &str) -> Option<SourceType> {
+    Some(match value {
         "Radius" => SourceType::Radius,
         "AdLog" => SourceType::AdLog,
         "Dhcp" | "DhcpLease" => SourceType::DhcpLease,
         "Manual" => SourceType::Manual,
-        "vpn_anyconnect" => SourceType::VpnAnyConnect,
-        "vpn_globalprotect" => SourceType::VpnGlobalProtect,
-        "vpn_fortinet" => SourceType::VpnFortinet,
-        _ => SourceType::Manual,
-    }
+        "vpn_anyconnect" | "VpnAnyConnect" => SourceType::VpnAnyConnect,
+        "vpn_globalprotect" | "VpnGlobalProtect" => SourceType::VpnGlobalProtect,
+        "vpn_fortinet" | "VpnFortinet" => SourceType::VpnFortinet,
+        _ => return None,
+    })
 }
 
 /// Normalizes a MAC address to lowercase colon-separated format.
@@ -439,4 +464,36 @@ pub struct AuditEntry {
     pub details: Option<String>,
     pub ip_address: Option<String>,
     pub request_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceMapping;
+    use sqlx::{Connection, SqliteConnection};
+
+    #[tokio::test]
+    async fn mapping_distinguishes_null_from_empty_text_and_zero() -> Result<(), sqlx::Error> {
+        let mut db = SqliteConnection::connect("sqlite::memory:").await?;
+        for (text, id) in [(None, None), (Some(""), Some(0_i64))] {
+            let row = sqlx::query(
+                "SELECT '192.0.2.1' AS ip, 'desk' AS user, 'Manual' AS source,
+                        NULL AS mac, datetime('now') AS last_seen, 80 AS confidence,
+                        1 AS is_active, NULL AS vendor, ?1 AS subnet_id,
+                        ?2 AS subnet_name, ?2 AS hostname, ?2 AS device_type,
+                        ?2 AS country_code, ?2 AS city",
+            )
+            .bind(id)
+            .bind(text)
+            .fetch_one(&mut db)
+            .await?;
+            let mapping = DeviceMapping::from_row(&row)?;
+            assert_eq!(mapping.subnet_id, id);
+            assert_eq!(mapping.subnet_name.as_deref(), text);
+            assert_eq!(mapping.hostname.as_deref(), text);
+            assert_eq!(mapping.device_type.as_deref(), text);
+            assert_eq!(mapping.country_code.as_deref(), text);
+            assert_eq!(mapping.city.as_deref(), text);
+        }
+        Ok(())
+    }
 }

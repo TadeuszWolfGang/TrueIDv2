@@ -38,6 +38,6 @@ unless they prefer to remain anonymous.
 - Never expose the engine admin API (port `8080`) outside your internal network.
 - Set `TRUEID_DEV_MODE=false` in production.
 - Use TLS termination (reverse proxy or native certs) for the web dashboard.
-- Rotate `JWT_SECRET`, `ENGINE_SERVICE_TOKEN`, and `CONFIG_ENCRYPTION_KEY` periodically.
+- Use the [separate rotation procedures](docs/KEY_ROTATION.md) for JWT signing, engine authentication and stored credentials. Retain each data key separately for as long as its backups exist.
 - Restrict RADIUS shared secrets to known NAS devices.
 - Review the [Deployment Guide](docs/DEPLOYMENT.md) for hardening recommendations.

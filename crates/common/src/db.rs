@@ -1,7 +1,7 @@
 //! Data access layer for TrueID (SQLite via sqlx).
 
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
@@ -10,11 +10,24 @@ use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::model::{AgentInfo, DeviceMapping, IdentityEvent, SourceType, StoredEvent, SyncStatus};
+#[cfg(test)]
+use crate::model::IdentityEvent;
+use crate::model::{AgentInfo, DeviceMapping, SourceType, StoredEvent, SyncStatus};
+
+mod identity;
+mod integrations;
+mod policy;
+pub mod rotation;
+pub use identity::{session_cutoff, MappingDecision, MappingWinner};
+pub use integrations::{KEY_CHECK_HEADER, KEY_CHECK_MARKER};
+pub use policy::{SourcePolicy, SourcePolicyUpdate, SourceRule};
 
 /// Config keys whose values are encrypted at rest when an encryption key is available.
 const SENSITIVE_CONFIG_KEYS: &[&str] = &["sycope_pass", "sycope_login"];
 const DEFAULT_RUNTIME_MIGRATIONS_DIR: &str = "/app/migrations";
+// Bump with each new migration. A truncated runtime directory must never
+// redefine the schema this binary expects.
+const SCHEMA_VERSION: i64 = 45;
 
 /// Canonical SELECT columns for mapping queries.
 ///
@@ -23,21 +36,47 @@ pub const MAPPING_SELECT: &str =
     "SELECT m.ip, m.user, m.source, m.last_seen, m.confidence, m.mac, m.is_active, m.vendor,
             m.subnet_id, s.name as subnet_name, d.hostname, m.device_type, m.multi_user,
             m.country_code, m.city,
-            (SELECT GROUP_CONCAT(DISTINCT ug.group_name)
+            (SELECT json_group_array(DISTINCT ug.group_name)
              FROM user_groups ug
              WHERE lower(ug.username) = lower(m.user)) as group_names,
-            (SELECT GROUP_CONCAT(DISTINCT sess.user)
+            (SELECT json_group_array(DISTINCT sess.user)
              FROM ip_sessions sess
              WHERE sess.ip = m.ip AND sess.is_active = 1) as session_users,
             (SELECT GROUP_CONCAT(DISTINCT t.tag || '|' || COALESCE(t.color, '#6b8579'))
              FROM ip_tags t
              WHERE t.ip = m.ip) as ip_tags_csv";
 
+/// Indexed UTC keys shared by the retention executor and the admin API.
+/// Only these table and column names may be interpolated into retention SQL.
+pub fn retention_utc_column(table: &str) -> Option<&'static str> {
+    match table {
+        "events" | "audit_log" => Some("timestamp_utc"),
+        "conflicts" => Some("detected_at_utc"),
+        "alert_history" => Some("fired_at_utc"),
+        "notification_deliveries" => Some("delivered_at_utc"),
+        "firewall_push_history" => Some("pushed_at_utc"),
+        "report_snapshots" => Some("generated_at_utc"),
+        "dns_cache" => Some("resolved_at_utc"),
+        _ => None,
+    }
+}
+
 /// SQLite-backed database access.
 pub struct Db {
     pool: SqlitePool,
+    migration_checksums: Vec<Vec<u8>>,
     pepper: Option<String>,
     encryption_key: Option<[u8; 32]>,
+}
+
+/// Validated input shared by report schedule creation and updates.
+pub struct ReportScheduleInput<'a> {
+    pub name: &'a str,
+    pub report_type: &'a str,
+    pub schedule_cron: &'a str,
+    pub enabled: bool,
+    pub channel_ids_json: &'a str,
+    pub include_sections_json: &'a str,
 }
 
 /// Report schedule persistence model.
@@ -66,6 +105,7 @@ impl Db {
     pub fn new(pool: SqlitePool, pepper: Option<String>, encryption_key: Option<[u8; 32]>) -> Self {
         Self {
             pool,
+            migration_checksums: Vec::new(),
             pepper,
             encryption_key,
         }
@@ -76,6 +116,32 @@ impl Db {
     /// Useful for running custom queries not covered by Db methods.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Validate the live database against the migrations loaded at startup.
+    /// Callers bound the whole operation, including pool and SQLite lock waits.
+    pub async fn check_ready(&self) -> Result<()> {
+        {
+            let mut conn = self.pool.acquire().await?;
+            self.check_connection(&mut conn).await?;
+        }
+        self.check_integrations().await
+    }
+
+    async fn check_connection(&self, conn: &mut sqlx::SqliteConnection) -> Result<()> {
+        // Resolve critical columns even on an empty installation. SQLite
+        // can optimize away an EXISTS subquery inside a constant-false WHERE.
+        sqlx::query(
+            "SELECT users.id, events.id, ip_sessions.ip, publication_outbox.delivery_id
+             FROM users, events, ip_sessions, publication_outbox LIMIT 0",
+        )
+        .execute(&mut *conn)
+        .await?;
+        // Check write access without changing any rows.
+        sqlx::query("UPDATE mappings SET ip = ip WHERE 0")
+            .execute(&mut *conn)
+            .await?;
+        check_history(conn, &self.migration_checksums).await
     }
 
     /// Returns the optional Argon2 pepper for password hashing.
@@ -115,130 +181,6 @@ impl Db {
         self.pool.close().await;
     }
 
-    /// Inserts or updates a mapping based on event freshness.
-    ///
-    /// Parameters: `event` - identity event to persist,
-    /// `vendor` - optional vendor name resolved from OUI database.
-    /// Returns: `Ok(())` on success or an error.
-    pub async fn upsert_mapping(&self, event: IdentityEvent, vendor: Option<&str>) -> Result<()> {
-        let source = source_to_str(event.source);
-        let ip = event.ip.to_string();
-        let last_seen = event.timestamp;
-        let confidence: i64 = i64::from(event.confidence_score);
-
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO events (ip, user, source, timestamp, raw_data)
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&ip)
-        .bind(&event.user)
-        .bind(source)
-        .bind(last_seen)
-        .bind(&event.raw_data)
-        .execute(&mut *tx)
-        .await?;
-
-        let existing_source: Option<String> =
-            sqlx::query("SELECT source FROM mappings WHERE ip = ?")
-                .bind(&ip)
-                .fetch_optional(&mut *tx)
-                .await?
-                .map(|row| row.try_get("source"))
-                .transpose()?;
-
-        let mac = event.mac.as_deref();
-        match existing_source {
-            None => {
-                sqlx::query(
-                    "INSERT INTO mappings (ip, user, source, last_seen, confidence, mac, is_active, vendor)
-                     VALUES (?, ?, ?, ?, ?, ?, true, ?)",
-                )
-                .bind(&ip)
-                .bind(&event.user)
-                .bind(source)
-                .bind(last_seen)
-                .bind(confidence)
-                .bind(mac)
-                .bind(vendor)
-                .execute(&mut *tx)
-                .await?;
-            }
-            Some(existing_source) => {
-                let existing_priority = source_priority(&source_from_str(&existing_source));
-                let incoming_priority = source_priority(&event.source);
-                if incoming_priority >= existing_priority {
-                    sqlx::query(
-                        "UPDATE mappings
-                         SET user = ?, source = ?, last_seen = ?, confidence = ?,
-                             mac = COALESCE(?, mac), is_active = true,
-                             vendor = COALESCE(?, vendor)
-                         WHERE ip = ?",
-                    )
-                    .bind(&event.user)
-                    .bind(source)
-                    .bind(last_seen)
-                    .bind(confidence)
-                    .bind(mac)
-                    .bind(vendor)
-                    .bind(&ip)
-                    .execute(&mut *tx)
-                    .await?;
-                } else {
-                    sqlx::query(
-                        "UPDATE mappings
-                         SET last_seen = ?, confidence = ?, mac = COALESCE(?, mac),
-                             is_active = true, vendor = COALESCE(?, vendor)
-                         WHERE ip = ?",
-                    )
-                    .bind(last_seen)
-                    .bind(confidence)
-                    .bind(mac)
-                    .bind(vendor)
-                    .bind(&ip)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-        }
-
-        sqlx::query(
-            "INSERT INTO ip_sessions (ip, user, source, mac, session_start, last_seen, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, 1)
-             ON CONFLICT(ip, user, source) DO UPDATE SET
-                 last_seen = excluded.last_seen,
-                 mac = COALESCE(excluded.mac, ip_sessions.mac),
-                 is_active = 1",
-        )
-        .bind(&ip)
-        .bind(&event.user)
-        .bind(source)
-        .bind(mac)
-        .bind(last_seen)
-        .bind(last_seen)
-        .execute(&mut *tx)
-        .await?;
-
-        let active_count: i64 = sqlx::query(
-            "SELECT COUNT(DISTINCT user) as c FROM ip_sessions WHERE ip = ? AND is_active = 1",
-        )
-        .bind(&ip)
-        .fetch_one(&mut *tx)
-        .await?
-        .try_get("c")
-        .unwrap_or(0);
-
-        sqlx::query("UPDATE mappings SET multi_user = ? WHERE ip = ?")
-            .bind(active_count > 1)
-            .bind(&ip)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-
-        Ok(())
-    }
-
     /// Retrieves a mapping for the given IP.
     ///
     /// Parameters: `ip` - IP address string to look up.
@@ -262,40 +204,101 @@ impl Db {
         Ok(Some(DeviceMapping::from_row(&row)?))
     }
 
-    /// Marks mappings as inactive when `last_seen` exceeds the TTL.
-    ///
-    /// Parameters: `ttl_minutes` - inactivity threshold in minutes.
-    /// Returns: number of deactivated rows or an error.
+    /// Expires sessions at the TTL boundary and returns the number of deactivated IPs.
     pub async fn deactivate_stale(&self, ttl_minutes: i64) -> Result<u64> {
-        let result = sqlx::query(
-            "UPDATE mappings SET is_active = false
-             WHERE last_seen < datetime('now', ? || ' minutes')
-               AND is_active = true",
+        self.deactivate_stale_at(ttl_minutes, Utc::now()).await
+    }
+
+    /// Apply one expiration cycle using the same clock for every row.
+    pub async fn deactivate_stale_at(&self, ttl_minutes: i64, now: DateTime<Utc>) -> Result<u64> {
+        anyhow::ensure!(ttl_minutes > 0, "Session TTL must be positive");
+        let cutoff = chrono::Duration::try_minutes(ttl_minutes)
+            .and_then(|ttl| now.checked_sub_signed(ttl))
+            .context("Session TTL out of range")?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Use the same SQLite conversion as migration 0032, including rounding.
+        let cutoff: String = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?)")
+            .bind(cutoff)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        let deactivated = Self::reconcile_sessions(&mut tx, &cutoff, None).await?;
+        tx.commit().await?;
+        Ok(deactivated)
+    }
+
+    /// A policy change or a legacy rebuild includes all competing sessions, even between TTL cycles.
+    async fn reconcile_sessions(
+        conn: &mut sqlx::SqliteConnection,
+        cutoff: &str,
+        rerank: Option<&SourcePolicy>,
+    ) -> Result<u64> {
+        // Limit reconciliation to the indexed ranges that actually expired.
+        // Include legacy mappings without a session and sessions whose owner
+        // has a more recent mapping timestamp. The temp table is connection-local
+        // and both insertion and clearing belong to this transaction.
+        sqlx::query("CREATE TEMP TABLE IF NOT EXISTS ttl_ips (ip TEXT PRIMARY KEY) WITHOUT ROWID")
+            .execute(&mut *conn)
+            .await?;
+        let due = sqlx::query(
+            "INSERT OR IGNORE INTO temp.ttl_ips
+             SELECT ip FROM ip_sessions WHERE is_active = 1 AND last_seen_utc <= ?1
+             UNION ALL
+             SELECT ip FROM mappings WHERE is_active = 1 AND last_seen_utc <= ?1",
         )
-        .bind(-ttl_minutes)
-        .execute(&self.pool)
+        .bind(cutoff)
+        .execute(&mut *conn)
         .await?;
+        if rerank.is_some() {
+            sqlx::query(
+                "INSERT OR IGNORE INTO temp.ttl_ips
+                SELECT ip FROM ip_sessions WHERE is_active = 1
+                GROUP BY ip HAVING COUNT(*) > 1",
+            )
+            .execute(&mut *conn)
+            .await?;
+        } else if due.rows_affected() == 0 {
+            return Ok(0);
+        }
 
         sqlx::query(
-            "UPDATE ip_sessions SET is_active = 0
-             WHERE is_active = 1 AND last_seen < datetime('now', ? || ' minutes')",
+            "UPDATE ip_sessions SET is_active = 0 WHERE is_active = 1 AND last_seen_utc <= ?",
         )
-        .bind(-ttl_minutes)
-        .execute(&self.pool)
+        .bind(cutoff)
+        .execute(&mut *conn)
         .await?;
 
-        sqlx::query(
-            "UPDATE mappings
-             SET multi_user = (
-                 SELECT CASE WHEN COUNT(DISTINCT user) > 1 THEN 1 ELSE 0 END
-                 FROM ip_sessions
-                 WHERE ip = mappings.ip AND is_active = 1
-             )",
+        let deactivated = sqlx::query(
+            "UPDATE mappings AS m SET is_active = 0, multi_user = 0
+             WHERE m.ip IN (SELECT ip FROM temp.ttl_ips) AND m.is_active
+               AND NOT EXISTS (SELECT 1 FROM ip_sessions s WHERE s.ip = m.ip AND s.is_active = 1)",
         )
-        .execute(&self.pool)
-        .await?;
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
 
-        Ok(result.rows_affected())
+        // A surviving owner may change when the strongest session expires.
+        let survivors: Vec<String> = sqlx::query_scalar(
+            "SELECT m.ip FROM mappings m
+             WHERE m.ip IN (SELECT ip FROM temp.ttl_ips) AND m.is_active",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let current;
+        let policy = if let Some(policy) = rerank {
+            policy
+        } else {
+            current = SourcePolicy::load(conn).await?;
+            &current
+        };
+        for ip in survivors {
+            identity::project_winner(conn, &ip, policy).await?;
+        }
+
+        sqlx::query("DELETE FROM temp.ttl_ips")
+            .execute(&mut *conn)
+            .await?;
+        Ok(deactivated)
     }
 
     /// Retrieves only active mappings (is_active = true).
@@ -309,7 +312,7 @@ impl Db {
              LEFT JOIN subnets s ON m.subnet_id = s.id
              LEFT JOIN dns_cache d ON m.ip = d.ip
              WHERE m.is_active = true
-             ORDER BY m.last_seen DESC"
+             ORDER BY m.last_seen_utc DESC, m.ip"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(&self.pool)
@@ -329,7 +332,7 @@ impl Db {
     /// Returns: list of `StoredEvent` values or an error.
     pub async fn get_events_since(&self, since: DateTime<Utc>) -> Result<Vec<StoredEvent>> {
         let rows = sqlx::query(
-            "SELECT id, ip, user, source, timestamp, raw_data
+            "SELECT id, ip, user, source, timestamp, raw_data, windows_event_id, windows_record_id, event_kind, outcome, agent, source_time, received_at, source_status
              FROM events
              WHERE timestamp > ?
              ORDER BY timestamp ASC",
@@ -347,6 +350,14 @@ impl Db {
                 source: row.try_get("source")?,
                 timestamp: row.try_get("timestamp")?,
                 raw_data: row.try_get("raw_data")?,
+                windows_event_id: row.try_get("windows_event_id")?,
+                windows_record_id: row.try_get("windows_record_id")?,
+                event_kind: row.try_get("event_kind")?,
+                outcome: row.try_get("outcome")?,
+                agent: row.try_get("agent")?,
+                source_time: row.try_get("source_time")?,
+                received_at: row.try_get("received_at")?,
+                source_status: row.try_get("source_status")?,
             });
         }
 
@@ -396,9 +407,10 @@ impl Db {
     /// storing them in plaintext is never acceptable (legacy plaintext rows
     /// are still auto-encrypted at next startup with a key present).
     pub async fn set_config(&self, key: &str, value: &str) -> Result<()> {
+        anyhow::ensure!(key != rotation::MARKER, "Reserved key");
         let stored = if SENSITIVE_CONFIG_KEYS.contains(&key) {
             match self.encryption_key.as_ref() {
-                Some(ref enc_key) => encrypt_value(enc_key, value)?,
+                Some(enc_key) => encrypt_value(enc_key, value)?,
                 None => anyhow::bail!(
                     "CONFIG_ENCRYPTION_KEY is not set — refusing to store sensitive config key '{key}' in plaintext"
                 ),
@@ -560,17 +572,23 @@ impl Db {
 
     /// Deletes a mapping by IP. Returns true if a row was deleted.
     pub async fn delete_mapping(&self, ip: &str) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let res = sqlx::query("DELETE FROM mappings WHERE ip = ?")
             .bind(ip)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("UPDATE ip_sessions SET is_active = 0 WHERE ip = ? AND is_active = 1")
+            .bind(ip)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
     /// Returns events for a specific IP, most recent first.
     pub async fn get_events_for_ip(&self, ip: &str, limit: i64) -> Result<Vec<StoredEvent>> {
         let rows = sqlx::query(
-            "SELECT id, ip, user, source, timestamp, raw_data
+            "SELECT id, ip, user, source, timestamp, raw_data, windows_event_id, windows_record_id, event_kind, outcome, agent, source_time, received_at, source_status
              FROM events WHERE ip = ? ORDER BY timestamp DESC LIMIT ?",
         )
         .bind(ip)
@@ -586,6 +604,14 @@ impl Db {
                 source: r.try_get("source")?,
                 timestamp: r.try_get("timestamp")?,
                 raw_data: r.try_get("raw_data")?,
+                windows_event_id: r.try_get("windows_event_id")?,
+                windows_record_id: r.try_get("windows_record_id")?,
+                event_kind: r.try_get("event_kind")?,
+                outcome: r.try_get("outcome")?,
+                agent: r.try_get("agent")?,
+                source_time: r.try_get("source_time")?,
+                received_at: r.try_get("received_at")?,
+                source_status: r.try_get("source_status")?,
             });
         }
         Ok(out)
@@ -601,7 +627,7 @@ impl Db {
              FROM mappings m
              LEFT JOIN subnets s ON m.subnet_id = s.id
              LEFT JOIN dns_cache d ON m.ip = d.ip
-             ORDER BY m.last_seen DESC
+             ORDER BY m.last_seen_utc DESC, m.ip
              LIMIT ?"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
@@ -659,12 +685,7 @@ impl Db {
     /// Returns: inserted row ID.
     pub async fn create_report_schedule(
         &self,
-        name: &str,
-        report_type: &str,
-        schedule_cron: &str,
-        enabled: bool,
-        channel_ids_json: &str,
-        include_sections_json: &str,
+        schedule: ReportScheduleInput<'_>,
         created_by: i64,
     ) -> Result<i64> {
         let created = sqlx::query(
@@ -672,12 +693,12 @@ impl Db {
              (name, report_type, schedule_cron, enabled, channel_ids, include_sections, created_by, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
         )
-        .bind(name)
-        .bind(report_type)
-        .bind(schedule_cron)
-        .bind(enabled)
-        .bind(channel_ids_json)
-        .bind(include_sections_json)
+        .bind(schedule.name)
+        .bind(schedule.report_type)
+        .bind(schedule.schedule_cron)
+        .bind(schedule.enabled)
+        .bind(schedule.channel_ids_json)
+        .bind(schedule.include_sections_json)
         .bind(created_by)
         .execute(&self.pool)
         .await?;
@@ -691,24 +712,19 @@ impl Db {
     pub async fn update_report_schedule(
         &self,
         id: i64,
-        name: &str,
-        report_type: &str,
-        schedule_cron: &str,
-        enabled: bool,
-        channel_ids_json: &str,
-        include_sections_json: &str,
+        schedule: ReportScheduleInput<'_>,
     ) -> Result<bool> {
         let updated = sqlx::query(
             "UPDATE report_schedules
              SET name = ?, report_type = ?, schedule_cron = ?, enabled = ?, channel_ids = ?, include_sections = ?, updated_at = datetime('now')
              WHERE id = ?",
         )
-        .bind(name)
-        .bind(report_type)
-        .bind(schedule_cron)
-        .bind(enabled)
-        .bind(channel_ids_json)
-        .bind(include_sections_json)
+        .bind(schedule.name)
+        .bind(schedule.report_type)
+        .bind(schedule.schedule_cron)
+        .bind(schedule.enabled)
+        .bind(schedule.channel_ids_json)
+        .bind(schedule.include_sections_json)
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -771,30 +787,33 @@ impl Db {
 /// Analytics helper re-exports for backwards compatibility.
 pub use crate::db_analytics::*;
 
-/// Connects to the database, runs migrations, and returns a ready `Db` instance.
-///
-/// Reads `ARGON2_PEPPER` env var for password hashing pepper.
-/// Parameters: `db_url` - SQLite connection string (e.g. "sqlite://trueid.db").
-/// Returns: initialized `Db` or an error.
-/// Encrypts a plaintext value using AES-256-GCM.
-///
-/// Parameters: `key` - 32-byte encryption key, `plaintext` - value to encrypt.
-/// Returns: "enc:" + base64(nonce ‖ ciphertext+tag).
+/// Bind the format and the backup key identifier to the GCM tag.
+fn envelope(key: &[u8; 32]) -> String {
+    format!("enc:v1:{}:", rotation::key_id(key))
+}
+
 fn encrypt_value(key: &[u8; 32], plaintext: &str) -> Result<String> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(key.into());
     // aes-gcm 0.11 moved generate_nonce behind the rand_core feature;
     // fill the 96-bit nonce from the OS RNG via rand instead.
     let mut nonce_bytes = [0_u8; 12];
     use rand::Rng;
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::<aes_gcm::aead::consts::U12>::from(nonce_bytes);
+    let header = envelope(key);
     let ciphertext = cipher
-        .encrypt(&nonce, plaintext.as_bytes())
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: header.as_bytes(),
+            },
+        )
         .map_err(|e| anyhow::anyhow!("AES-GCM encrypt failed: {e}"))?;
     let mut blob = nonce.to_vec();
     blob.extend_from_slice(&ciphertext);
     let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
-    Ok(format!("enc:{encoded}"))
+    Ok(format!("{header}{encoded}"))
 }
 
 /// Decrypts a stored "enc:..." value using AES-256-GCM.
@@ -802,44 +821,83 @@ fn encrypt_value(key: &[u8; 32], plaintext: &str) -> Result<String> {
 /// Parameters: `key` - 32-byte encryption key, `stored` - "enc:" prefixed value.
 /// Returns: decrypted plaintext string.
 fn decrypt_value(key: &[u8; 32], stored: &str) -> Result<String> {
-    let encoded = stored
+    let body = stored
         .strip_prefix("enc:")
-        .ok_or_else(|| anyhow::anyhow!("not an encrypted value"))?;
+        .context("not an encrypted value")?;
+    // Legacy envelopes contain just base64. Never retry a versioned value as legacy.
+    let (encoded, aad) = if body.contains(':') {
+        let header = envelope(key);
+        let encoded = stored
+            .strip_prefix(&header)
+            .context("unknown format or key version")?;
+        (encoded, &stored.as_bytes()[..header.len()])
+    } else {
+        (body, &[][..])
+    };
     let blob = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .context("base64 decode failed")?;
-    if blob.len() < 12 {
+    if blob.len() < 12 + 16 {
         anyhow::bail!("encrypted blob too short");
     }
     let (nonce_bytes, ciphertext) = blob.split_at(12);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    let nonce = Nonce::from_slice(nonce_bytes);
+    let cipher = Aes256Gcm::new(key.into());
+    let nonce: &[u8; 12] = nonce_bytes.try_into()?;
     let plaintext = cipher
-        .decrypt(nonce, ciphertext)
+        .decrypt(
+            nonce.into(),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|e| anyhow::anyhow!("AES-GCM decrypt failed: {e}"))?;
     String::from_utf8(plaintext).context("decrypted value is not valid UTF-8")
 }
 
-/// Parses CONFIG_ENCRYPTION_KEY env var (64 hex chars → 32 bytes).
-///
-/// Returns: `Some([u8; 32])` if set and valid, `None` otherwise.
-fn parse_encryption_key() -> Option<[u8; 32]> {
-    let hex = std::env::var("CONFIG_ENCRYPTION_KEY").ok()?;
-    let hex = hex.trim();
-    if hex.is_empty() {
-        return None;
+/// Docker supplies a secret file. Native deployments can still use the
+/// original variable. Never fall back to a second key on a read error.
+pub fn parse_encryption_key() -> Option<[u8; 32]> {
+    let file = std::env::var_os("CONFIG_ENCRYPTION_KEY_FILE");
+    let direct = std::env::var_os("CONFIG_ENCRYPTION_KEY");
+    match read_key(file.as_deref().map(Path::new), direct.as_deref()) {
+        Ok(key) => key,
+        Err(_) => {
+            tracing::error!("Invalid or unreadable configuration key. Set exactly one of CONFIG_ENCRYPTION_KEY_FILE and CONFIG_ENCRYPTION_KEY (64 hex digits)");
+            None
+        }
     }
-    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        tracing::warn!("CONFIG_ENCRYPTION_KEY is set but not 64 hex chars — ignoring");
-        return None;
-    }
+}
+
+fn read_key(file: Option<&Path>, direct: Option<&std::ffi::OsStr>) -> Result<Option<[u8; 32]>> {
+    let value = match (file, direct) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => anyhow::bail!("conflicting key sources"),
+        (Some(path), None) => {
+            use std::io::Read;
+            let mut text = String::new();
+            std::fs::File::open(path)?
+                .take(67)
+                .read_to_string(&mut text)?;
+            text
+        }
+        (None, Some(value)) => value.to_str().context("invalid key encoding")?.to_owned(),
+    };
+    let hex = value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .unwrap_or(&value);
+    anyhow::ensure!(
+        hex.len() == 64 && hex.is_ascii() && hex.bytes().all(|c| c.is_ascii_hexdigit()),
+        "invalid configuration key"
+    );
     let mut key = [0u8; 32];
     for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
         let hi = hex_nibble(chunk[0]);
         let lo = hex_nibble(chunk[1]);
         key[i] = (hi << 4) | lo;
     }
-    Some(key)
+    Ok(Some(key))
 }
 
 /// Converts an ASCII hex char to its 4-bit value.
@@ -850,6 +908,26 @@ fn hex_nibble(b: u8) -> u8 {
         b'A'..=b'F' => b - b'A' + 10,
         _ => 0,
     }
+}
+
+async fn check_history(conn: &mut sqlx::SqliteConnection, checksums: &[Vec<u8>]) -> Result<()> {
+    let history: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version LIMIT ?",
+    )
+    .bind(SCHEMA_VERSION + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    anyhow::ensure!(
+        history.len() == SCHEMA_VERSION as usize
+            && history
+                .iter()
+                .enumerate()
+                .all(|(i, (version, success, checksum))| {
+                    *version == i as i64 + 1 && *success == 1 && checksums.get(i) == Some(checksum)
+                }),
+        "SQLite migration history does not match the application"
+    );
+    Ok(())
 }
 
 /// Auto-encrypts plaintext sensitive config values on startup.
@@ -890,27 +968,147 @@ async fn auto_encrypt_sensitive_config(pool: &SqlitePool, key: &[u8; 32]) -> Res
 ///
 /// Parameters: `db_url` - SQLite connection string (e.g. "sqlite://trueid.db").
 /// Returns: initialized `Db` or an error.
-/// Reads `ARGON2_PEPPER` and `CONFIG_ENCRYPTION_KEY` env vars.
+/// Reads `ARGON2_PEPPER` and the configuration key from the environment or a secret file.
 pub async fn init_db(db_url: &str) -> Result<Db> {
+    init_db_with_key(db_url, parse_encryption_key()).await
+}
+
+/// Reuse the key checked by web before any database changes.
+pub async fn init_db_with_key(db_url: &str, encryption_key: Option<[u8; 32]>) -> Result<Db> {
+    open_database(db_url, encryption_key, true).await
+}
+
+/// Web is a data writer, but has no responsibility for upgrading a deployed database.
+pub async fn open_web_db(db_url: &str, encryption_key: Option<[u8; 32]>) -> Result<Db> {
+    open_database(db_url, encryption_key, false).await
+}
+
+/// Only the engine changes the persistent journal. A joining web process
+/// must never attempt a mode switch while another service is writing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Journal {
+    Wal,
+    Delete,
+}
+
+impl Journal {
+    fn parse(value: Option<&str>) -> Result<Self> {
+        match value.map(str::trim) {
+            None => Ok(Self::Wal),
+            Some(s) if s.eq_ignore_ascii_case("wal") => Ok(Self::Wal),
+            Some(s) if s.eq_ignore_ascii_case("delete") => Ok(Self::Delete),
+            _ => anyhow::bail!("TRUEID_SQLITE_JOURNAL_MODE must be wal or delete"),
+        }
+    }
+
+    async fn configure(self, conn: &mut sqlx::SqliteConnection, migrate: bool) -> Result<()> {
+        // Query SQLite rather than guessing from the URL. This also covers
+        // named in-memory databases and shared-cache test fixtures.
+        let path: String =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+                .fetch_one(&mut *conn)
+                .await?;
+        let expected = match self {
+            Self::Wal => "wal",
+            Self::Delete => "delete",
+        };
+        let mut actual: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut *conn)
+            .await?;
+        if !path.is_empty() && actual != expected {
+            if migrate {
+                let pragma = match self {
+                    Self::Wal => "PRAGMA journal_mode=WAL",
+                    Self::Delete => "PRAGMA journal_mode=DELETE",
+                };
+                actual = sqlx::query_scalar(pragma)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .context("Cannot change SQLite journal mode. Stop other database users and check local disk permissions")?;
+            }
+            anyhow::ensure!(
+                actual == expected,
+                "Expected SQLite journal mode {expected}, got {actual}. Check TRUEID_SQLITE_JOURNAL_MODE and start the engine before web"
+            );
+        }
+        let (synchronous, busy_ms, sqlite): (i64, i64, String) =
+            sqlx::query_as("SELECT synchronous, timeout, sqlite_version() FROM pragma_synchronous, pragma_busy_timeout")
+                .fetch_one(&mut *conn)
+                .await?;
+        anyhow::ensure!(synchronous == 2, "SQLite requires synchronous=FULL");
+        tracing::info!(journal=%actual, synchronous, busy_ms, %sqlite, migrate, schema=SCHEMA_VERSION, "Verified SQLite schema");
+        Ok(())
+    }
+}
+
+async fn open_database(
+    db_url: &str,
+    encryption_key: Option<[u8; 32]>,
+    migrate: bool,
+) -> Result<Db> {
+    let journal = match std::env::var("TRUEID_SQLITE_JOURNAL_MODE") {
+        Ok(value) => Journal::parse(Some(&value))?,
+        Err(std::env::VarError::NotPresent) => Journal::parse(None)?,
+        Err(_) => anyhow::bail!("TRUEID_SQLITE_JOURNAL_MODE must be wal or delete"),
+    };
     ensure_sqlite_parent_dir(db_url)?;
-    let pool = SqlitePool::connect(db_url).await?;
+    // FULL and busy_timeout are connection-local. Apply them to every
+    // connection, including those opened later by the pool.
+    let options = db_url
+        .parse::<sqlx::sqlite::SqliteConnectOptions>()?
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
+        // Release excess disk space when a WAL can be reused after a long
+        // read. Active frames remain available until readers release them.
+        .pragma("journal_size_limit", (16 * 1024 * 1024).to_string())
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = SqlitePool::connect_lazy_with(if migrate {
+        options
+    } else {
+        options.create_if_missing(false)
+    });
+    // Do not open a second connection before a WAL -> DELETE transition.
+    let mut setup = pool.acquire().await?;
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='config')",
+    )
+    .fetch_one(&mut *setup)
+    .await?
+    {
+        rotation::check_marker(&mut setup, encryption_key.as_ref()).await?;
+    }
     let migrations_dir = migrations_dir();
-    sqlx::migrate::Migrator::new(migrations_dir.as_path())
-        .await?
-        .run(&pool)
-        .await?;
+    let migrator = sqlx::migrate::Migrator::new(migrations_dir.as_path()).await?;
+    anyhow::ensure!(
+        migrator.iter().map(|m| m.version).eq(1..=SCHEMA_VERSION),
+        "Expected migrations 1 through {SCHEMA_VERSION}"
+    );
+    if migrate {
+        migrator.run(&mut *setup).await?;
+    }
+    let checksums: Vec<_> = migrator.iter().map(|m| m.checksum.to_vec()).collect();
+    check_history(&mut setup, &checksums).await?;
+    journal.configure(&mut setup, migrate).await?;
+    drop(setup);
     let pepper = std::env::var("ARGON2_PEPPER")
         .ok()
         .filter(|s| !s.is_empty());
-    let encryption_key = parse_encryption_key();
-
-    if let Some(ref key) = encryption_key {
+    if let Some(ref key) = encryption_key.filter(|_| migrate) {
         if let Err(e) = auto_encrypt_sensitive_config(&pool, key).await {
             tracing::warn!(error = %e, "Failed to auto-encrypt sensitive config values");
         }
     }
 
-    Ok(Db::new(pool, pepper, encryption_key))
+    let mut db = Db::new(pool, pepper, encryption_key);
+    db.migration_checksums = checksums;
+    if migrate {
+        db.activate_legacy_policy().await?;
+    }
+    // Keep diagnostics and repair paths available. Readiness repeats this
+    // check, so a repaired or disabled integration takes effect immediately.
+    if let Err(error) = db.check_integrations().await {
+        tracing::error!(%error, "Integration configuration unavailable at startup");
+    }
+    Ok(db)
 }
 
 /// Verifies that the SQLite parent directory is writable by the current process.
@@ -1037,25 +1235,66 @@ fn source_to_str(source: SourceType) -> &'static str {
 /// Re-export for backwards compatibility.
 pub use crate::model::source_from_str;
 
-/// Returns numeric priority for comparing sources (higher wins).
-///
-/// Parameters: `source` - source type.
-/// Returns: integer priority.
-fn source_priority(source: &SourceType) -> u8 {
-    match source {
-        SourceType::Radius => 3,
-        SourceType::AdLog => 2,
-        SourceType::VpnAnyConnect => 2,
-        SourceType::VpnGlobalProtect => 2,
-        SourceType::VpnFortinet => 2,
-        SourceType::DhcpLease => 1,
-        SourceType::Manual => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_mode_defaults_to_wal_and_rejects_unsafe_values() {
+        assert_eq!(Journal::parse(None).unwrap(), Journal::Wal);
+        assert_eq!(Journal::parse(Some("wal")).unwrap(), Journal::Wal);
+        assert_eq!(Journal::parse(Some("DELETE")).unwrap(), Journal::Delete);
+        for invalid in ["", "off", "memory", "wal; VACUUM"] {
+            assert!(Journal::parse(Some(invalid)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn web_cannot_change_journal_and_engine_can_switch_back_offline() -> Result<()> {
+        use sqlx::Connection;
+        let path =
+            std::env::temp_dir().join(format!("trueid-journal-{:032x}.db", rand::random::<u128>()));
+        let mut conn = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Full),
+        )
+        .await?;
+        sqlx::query("CREATE TABLE sample(id INTEGER)")
+            .execute(&mut conn)
+            .await?;
+        Journal::Delete.configure(&mut conn, true).await?;
+        assert!(Journal::Wal.configure(&mut conn, false).await.is_err());
+        Journal::Delete.configure(&mut conn, false).await?;
+        Journal::Wal.configure(&mut conn, true).await?;
+        sqlx::query("INSERT INTO sample VALUES (42)")
+            .execute(&mut conn)
+            .await?;
+        assert!(Journal::Delete.configure(&mut conn, false).await.is_err());
+        Journal::Wal.configure(&mut conn, false).await?;
+        Journal::Delete.configure(&mut conn, true).await?;
+        conn.close().await?;
+        let mut reopened = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+        )
+        .await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
+                .fetch_one(&mut reopened)
+                .await?,
+            "delete"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT id FROM sample")
+                .fetch_one(&mut reopened)
+                .await?,
+            42
+        );
+        reopened.close().await?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     #[test]
     fn sqlite_path_absolute_triple_slash() {
@@ -1135,6 +1374,61 @@ mod tests {
     #[test]
     fn ensure_parent_relative_no_parent_noop() {
         ensure_sqlite_parent_dir("sqlite:test.db").unwrap();
+    }
+
+    #[tokio::test]
+    async fn readiness_rechecks_live_history_and_write_access() {
+        let db = init_db("sqlite::memory:").await.unwrap();
+        db.check_ready().await.unwrap();
+        for (damage, repair) in [
+            (
+                "UPDATE _sqlx_migrations SET success=0 WHERE version=2",
+                "UPDATE _sqlx_migrations SET success=1 WHERE version=2",
+            ),
+            (
+                "UPDATE _sqlx_migrations SET version=999 WHERE version=1",
+                "UPDATE _sqlx_migrations SET version=1 WHERE version=999",
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(damage))
+                .execute(db.pool())
+                .await
+                .unwrap();
+            assert!(db.check_ready().await.is_err(), "accepted {damage}");
+            sqlx::query(sqlx::AssertSqlSafe(repair))
+                .execute(db.pool())
+                .await
+                .unwrap();
+            db.check_ready().await.unwrap();
+        }
+        // query_only applies to one connection, not the whole pool.
+        let mut conn = db.pool().acquire().await.unwrap();
+        sqlx::query("PRAGMA query_only=ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(db.check_connection(&mut conn).await.is_err());
+        sqlx::query("PRAGMA query_only=OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        db.check_connection(&mut conn).await.unwrap();
+        drop(conn);
+        sqlx::query("UPDATE _sqlx_migrations SET checksum=x'00' WHERE version=3")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db.check_ready().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn readiness_rejects_missing_critical_tables_despite_valid_version() {
+        let db = init_db("sqlite::memory:").await.unwrap();
+        sqlx::query("DROP TABLE publication_outbox")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db.check_ready().await.is_err());
     }
 
     #[test]
@@ -1238,32 +1532,41 @@ mod tests {
 
     // ── Phase 1: source_priority hierarchy ──
 
-    #[test]
-    fn test_source_priority_ordering() {
-        assert_eq!(source_priority(&SourceType::Radius), 3);
-        assert_eq!(source_priority(&SourceType::AdLog), 2);
-        assert_eq!(source_priority(&SourceType::VpnAnyConnect), 2);
-        assert_eq!(source_priority(&SourceType::VpnGlobalProtect), 2);
-        assert_eq!(source_priority(&SourceType::VpnFortinet), 2);
-        assert_eq!(source_priority(&SourceType::DhcpLease), 1);
-        assert_eq!(source_priority(&SourceType::Manual), 0);
+    async fn initial_priorities() -> impl Fn(SourceType) -> u8 {
+        let db = init_db("sqlite::memory:").await.unwrap();
+        let policy = db.source_policy().await.unwrap();
+        move |source| policy.rule(source).priority
     }
 
-    #[test]
-    fn test_source_priority_radius_wins_over_all() {
-        let radius = source_priority(&SourceType::Radius);
-        assert!(radius > source_priority(&SourceType::AdLog));
-        assert!(radius > source_priority(&SourceType::VpnAnyConnect));
-        assert!(radius > source_priority(&SourceType::DhcpLease));
-        assert!(radius > source_priority(&SourceType::Manual));
+    #[tokio::test]
+    async fn test_source_priority_ordering() {
+        let source_priority = initial_priorities().await;
+        assert_eq!(source_priority(SourceType::Radius), 3);
+        assert_eq!(source_priority(SourceType::AdLog), 2);
+        assert_eq!(source_priority(SourceType::VpnAnyConnect), 2);
+        assert_eq!(source_priority(SourceType::VpnGlobalProtect), 2);
+        assert_eq!(source_priority(SourceType::VpnFortinet), 2);
+        assert_eq!(source_priority(SourceType::DhcpLease), 1);
+        assert_eq!(source_priority(SourceType::Manual), 0);
     }
 
-    #[test]
-    fn test_source_priority_vpn_equals_adlog() {
-        let adlog = source_priority(&SourceType::AdLog);
-        assert_eq!(adlog, source_priority(&SourceType::VpnAnyConnect));
-        assert_eq!(adlog, source_priority(&SourceType::VpnGlobalProtect));
-        assert_eq!(adlog, source_priority(&SourceType::VpnFortinet));
+    #[tokio::test]
+    async fn test_source_priority_radius_wins_over_all() {
+        let source_priority = initial_priorities().await;
+        let radius = source_priority(SourceType::Radius);
+        assert!(radius > source_priority(SourceType::AdLog));
+        assert!(radius > source_priority(SourceType::VpnAnyConnect));
+        assert!(radius > source_priority(SourceType::DhcpLease));
+        assert!(radius > source_priority(SourceType::Manual));
+    }
+
+    #[tokio::test]
+    async fn test_source_priority_vpn_equals_adlog() {
+        let source_priority = initial_priorities().await;
+        let adlog = source_priority(SourceType::AdLog);
+        assert_eq!(adlog, source_priority(SourceType::VpnAnyConnect));
+        assert_eq!(adlog, source_priority(SourceType::VpnGlobalProtect));
+        assert_eq!(adlog, source_priority(SourceType::VpnFortinet));
     }
 
     // ── Phase 1: source_to_str / source_from_str round-trip ──
@@ -1409,12 +1712,12 @@ mod tests {
         assert_eq!(mapping_user(&db, "10.0.0.1").await, "radius-user");
         assert!(
             mapping.is_active,
-            "lower-priority event should still refresh is_active"
+            "the live higher-priority session should remain active"
         );
     }
 
     #[tokio::test]
-    async fn test_upsert_equal_priority_replaces() {
+    async fn test_upsert_equal_priority_newer_replaces() {
         let db = init_db("sqlite::memory:").await.unwrap();
         // AdLog (priority 2)
         db.upsert_mapping(
@@ -1429,7 +1732,7 @@ mod tests {
         .await
         .unwrap();
 
-        // VpnAnyConnect (priority 2) — equal, should replace (>= semantics)
+        // VpnAnyConnect (priority 2) — equal priority, later observation
         db.upsert_mapping(
             make_event(
                 "10.0.0.1",

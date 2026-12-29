@@ -35,7 +35,7 @@ pub(crate) fn decode_cursor_payload(
     request_id: &str,
     message: &str,
 ) -> Result<String, ApiError> {
-    if raw.is_empty() || raw.len() % 2 != 0 || !raw.is_ascii() {
+    if raw.is_empty() || !raw.len().is_multiple_of(2) || !raw.is_ascii() {
         return Err(invalid_cursor(request_id, message));
     }
 

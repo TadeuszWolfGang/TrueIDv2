@@ -107,7 +107,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: RetentionCmd,
     },
-    /// Service health check.
+    /// Check service readiness via /ready (exit 1 if unavailable).
     Health,
 }
 
@@ -218,15 +218,15 @@ enum UsersCmd {
 enum ExportCmd {
     /// Export mappings.
     Mappings {
-        /// Export format.
-        #[arg(long, default_value = "json")]
-        format: String,
+        /// Follow continuation cursors and join all parts into one document.
+        #[arg(long)]
+        all: bool,
     },
     /// Export events.
     Events {
-        /// Export format.
-        #[arg(long, default_value = "json")]
-        format: String,
+        /// Follow continuation cursors and join all parts into one document.
+        #[arg(long)]
+        all: bool,
         /// Lookback in days.
         #[arg(long, default_value = "7")]
         days: i64,

@@ -7,6 +7,7 @@ services:
       dockerfile: integrations/sycope/Dockerfile
     container_name: trueid-sycope-connector
     restart: always
+    command: [".venv/bin/python", "trueid_sync.py", "--scheduled"]
     volumes:
       - ./config.json:/app/integrations/sycope/config.json:ro
       - connector-state:/app/integrations/sycope/state
@@ -17,4 +18,4 @@ services:
 
 volumes:
   connector-state:
-    # Persists last_event_timestamp.txt across container restarts.
+    # Preserves lookup ownership, event cursor and last-run.json across restarts.

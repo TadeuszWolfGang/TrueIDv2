@@ -4,15 +4,19 @@ After=network.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=exec
 User=trueid
 Group=trueid
 WorkingDirectory=/opt/trueid
 EnvironmentFile=/opt/trueid/.env
-ExecStart=/opt/trueid/bin/trueid-engine
+UMask=0077
+ExecStartPre=/opt/trueid/current/scripts/check-systemd.sh
+ExecStart=/opt/trueid/current/bin/trueid-engine
+ExecStartPost=/opt/trueid/current/scripts/check-systemd.sh wait-engine
+TimeoutStartSec=90
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=15
+TimeoutStopSec=45
 
 # Security hardening
 NoNewPrivileges=yes

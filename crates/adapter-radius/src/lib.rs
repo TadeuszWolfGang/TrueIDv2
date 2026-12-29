@@ -7,8 +7,8 @@ use radius::core::packet::Packet;
 use radius::core::rfc2865;
 use std::net::{IpAddr, SocketAddr};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::Sender;
 use tracing::warn;
+use trueid_common::intake::EventSender;
 use trueid_common::model::{IdentityEvent, SourceType};
 
 const MAX_PACKET_SIZE: usize = 4096;
@@ -17,7 +17,7 @@ const MAX_PACKET_SIZE: usize = 4096;
 pub struct RadiusAdapter {
     bind_addr: SocketAddr,
     secret: Vec<u8>,
-    sender: Sender<IdentityEvent>,
+    sender: EventSender,
 }
 
 impl RadiusAdapter {
@@ -26,11 +26,11 @@ impl RadiusAdapter {
     /// Parameters: `bind_addr` - UDP bind address, `secret` - RADIUS shared secret,
     /// `sender` - channel for outgoing events.
     /// Returns: configured `RadiusAdapter`.
-    pub fn new(bind_addr: SocketAddr, secret: &[u8], sender: Sender<IdentityEvent>) -> Self {
+    pub fn new(bind_addr: SocketAddr, secret: &[u8], sender: impl Into<EventSender>) -> Self {
         Self {
             bind_addr,
             secret: secret.to_vec(),
-            sender,
+            sender: sender.into(),
         }
     }
 
@@ -39,11 +39,22 @@ impl RadiusAdapter {
     /// Parameters: none.
     /// Returns: `Ok(())` on graceful shutdown or an error.
     pub async fn run(&self) -> Result<()> {
+        self.run_with_ready(|| {}).await
+    }
+
+    /// Signals once all required sockets are bound. The signal is valid
+    /// only while this future is alive.
+    pub async fn run_with_ready(&self, on_bound: impl FnOnce()) -> Result<()> {
         let socket = UdpSocket::bind(self.bind_addr).await?;
+        on_bound();
         let mut buffer = vec![0_u8; MAX_PACKET_SIZE];
 
         loop {
-            let (len, peer) = socket.recv_from(&mut buffer).await?;
+            let (len, peer) = tokio::select! {
+                biased;
+                _ = self.sender.stopped() => return Ok(()),
+                result = socket.recv_from(&mut buffer) => result?,
+            };
             let packet_bytes = &buffer[..len];
             match self.parse_event(packet_bytes) {
                 Ok(Some(event)) => {

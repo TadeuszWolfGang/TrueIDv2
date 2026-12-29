@@ -9,6 +9,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tracing::warn;
+use trueid_common::db::retention_utc_column;
 
 use crate::error::{self, ApiError};
 use crate::helpers;
@@ -53,24 +54,6 @@ struct RetentionTableStats {
 struct RetentionStatsResponse {
     tables: Vec<RetentionTableStats>,
     database_size_bytes: i64,
-}
-
-/// Returns canonical timestamp column for each supported retention table.
-///
-/// Parameters: `table_name` - target table name.
-/// Returns: timestamp column name if supported.
-fn retention_timestamp_col(table_name: &str) -> Option<&'static str> {
-    match table_name {
-        "events" => Some("timestamp"),
-        "conflicts" => Some("detected_at"),
-        "alert_history" => Some("fired_at"),
-        "audit_log" => Some("timestamp"),
-        "notification_deliveries" => Some("delivered_at"),
-        "firewall_push_history" => Some("pushed_at"),
-        "report_snapshots" => Some("generated_at"),
-        "dns_cache" => Some("resolved_at"),
-        _ => None,
-    }
 }
 
 /// Lists all retention policies.
@@ -123,7 +106,7 @@ pub(crate) async fn update_policy(
     Json(body): Json<UpdateRetentionPolicyRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let db = helpers::require_db(&state, &auth.request_id)?;
-    if retention_timestamp_col(&table_name).is_none() {
+    if retention_utc_column(&table_name).is_none() {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             error::NOT_FOUND,
@@ -274,7 +257,7 @@ pub(crate) async fn stats(
     for row in rows {
         let table_name: String = row.try_get("table_name").unwrap_or_default();
         let retention_days: i64 = row.try_get("retention_days").unwrap_or(90);
-        let Some(ts_col) = retention_timestamp_col(&table_name) else {
+        let Some(ts_col) = retention_utc_column(&table_name) else {
             continue;
         };
         let count_sql = format!("SELECT COUNT(*) as c FROM {table_name}");

@@ -1,4 +1,4 @@
-.PHONY: setup run engine web check clean help secrets docker-build docker-up docker-down docker-logs docker-status docker-shell-engine docker-shell-web docker-backup test test-web test-engine lint test-integration smoke-test security-pipeline
+.PHONY: setup run engine web check clean help secrets docker-build docker-up docker-down docker-logs docker-status docker-shell-engine docker-shell-web docker-backup docker-rotate-key docker-restore test test-web test-engine lint test-integration smoke-test security-pipeline check-supervisors test-supervisors
 
 help: ## Show available commands
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -6,7 +6,7 @@ help: ## Show available commands
 
 setup: ## First-time setup: copy .env, build, init DB
 	@echo "=== TrueID Setup ==="
-	@test -f .env || (cp .env.example .env && echo "Created .env from .env.example") || \
+	@test -f .env || (umask 077 && cp .env.example .env && echo "Created .env from .env.example") || \
 		echo ".env.example not found — create .env manually (see README.md)"
 	@echo "Building project..."
 	cargo build
@@ -26,16 +26,16 @@ run: ## Run engine + web together (engine in background)
 	@echo "Starting web dashboard..."
 	cargo run -p trueid-web
 
-check: ## Health check: .env, DB, server status
-	@echo "=== TrueID Health Check ==="
-	@test -f .env && echo ".env exists" || echo ".env missing — run: make setup"
-	@test -f net-identity.db && echo "Database file exists" || echo "Database missing — run: make engine"
-	@nc -z 127.0.0.1 3000 2>/dev/null && echo "Web server running on port 3000" || echo "Web server not running — run: make web"
-	@nc -z 127.0.0.1 8080 2>/dev/null && echo "Engine admin API running on port 8080" || echo "Engine not running — run: make engine"
+check: ## Check web, engine, schema and required listeners
+	@python3 -I scripts/check_readiness.py "$${TRUEID_URL:-http://127.0.0.1:3000}"
 
-test-integration: ## Run integration tests (requires running instance)
-	@echo "Running integration tests against $${TRUEID_TEST_URL:-http://127.0.0.1:3000}..."
-	cargo test -p trueid-integration-tests -- --test-threads=1
+RUST_VERSION = $(shell sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+CHECK_BUILD = docker build -f Dockerfile.checks --build-arg RUST_VERSION=$(RUST_VERSION)
+
+test-integration: ## Run all auth and RBAC tests on isolated Docker fixtures
+	@set -eu; image=$$(mktemp); trap 'rm -f "$$image"' EXIT; \
+		$(CHECK_BUILD) --iidfile "$$image" --target integration .; \
+		docker run --init --rm --network none "$$(cat "$$image")"
 
 smoke-test: ## Run smoke test with curl (requires running instance)
 	@./scripts/smoke-test.sh $${TRUEID_TEST_URL:-http://127.0.0.1:3000}
@@ -43,19 +43,19 @@ smoke-test: ## Run smoke test with curl (requires running instance)
 security-pipeline: ## Run 3-layer security pipeline locally (SAST + container + DAST)
 	@./scripts/security-pipeline.sh
 
-secrets: ## Generate all required secrets for .env
-	@echo "JWT_SECRET=$$(openssl rand -hex 32)"
-	@echo "ENGINE_SERVICE_TOKEN=$$(openssl rand -hex 32)"
-	@echo "CONFIG_ENCRYPTION_KEY=$$(openssl rand -hex 32)"
-	@echo "ARGON2_PEPPER=$$(openssl rand -hex 16)"
-	@echo ""
-	@echo "Copy these values to your .env file."
+secrets: ## Print new secrets privately. Match RADIUS_SECRET on the accounting device
+	@./scripts/generate-secrets.sh
+
+.PHONY: package-systemd
+package-systemd: ## Export a Linux systemd installer in dist/ using the Docker builder
+	docker build --target systemd-package --output type=local,dest=dist .
 
 docker-build: ## Build Docker image
 	docker compose build
 
 docker-up: ## Start all services (detached)
-	docker compose up -d
+	docker compose up -d --wait --wait-timeout 120
+	docker compose ps --all --format json engine web | python3 -I scripts/check_readiness.py
 
 docker-down: ## Stop all services
 	docker compose down
@@ -72,16 +72,21 @@ docker-shell-engine: ## Open shell in engine container
 docker-shell-web: ## Open shell in web container
 	docker compose exec web sh
 
-docker-backup: ## Backup SQLite database
-	@mkdir -p backups
-	@STAMP=$$(date +%Y%m%d-%H%M%S); \
-	docker compose exec engine sqlite3 /app/data/net-identity.db ".backup '/app/data/backup.db'"; \
-	docker compose cp engine:/app/data/backup.db ./backups/trueid-$$STAMP.db; \
-	docker compose exec engine rm -f /app/data/backup.db; \
-	echo "Backup saved to ./backups/trueid-$$STAMP.db"
+docker-backup: ## Publish a verified SQLite snapshot from the Compose volume
+	@python3 -I scripts/docker_db.py backup
 
-test: ## Run all tests
-	cargo test --workspace
+docker-rotate-key: ## Create old and rotated snapshots offline using OLD_KEY_FILE and NEW_KEY_FILE
+	@python3 -I scripts/docker_db.py rotate
+
+docker-restore: ## Prepare a new volume from BACKUP=backups/trueid-... (services stopped)
+	@python3 -I scripts/docker_db.py restore
+
+test: ## Run workspace tests excluding opt-in live cases
+ifeq ($(shell command -v cargo),)
+	$(CHECK_BUILD) --target workspace-tests --no-cache-filter workspace-tests --progress=plain .
+else
+	cargo test --workspace --locked
+endif
 
 test-web: ## Run web E2E tests only
 	cargo test -p trueid-web
@@ -89,9 +94,19 @@ test-web: ## Run web E2E tests only
 test-engine: ## Run engine unit tests only
 	cargo test -p trueid-engine
 
-lint: ## Run clippy + fmt check
-	cargo fmt -- --check
-	cargo clippy --workspace -- -D warnings
+check-supervisors: ## Compare the four self-contained CI capture functions
+	python3 -IB scripts/supervision/generate.py
+
+test-supervisors: ## Test CI capture drift and process cleanup (full coverage requires Linux)
+	python3 -IB scripts/supervision/test_capture.py -v
+
+lint: check-supervisors ## Check formatting and all workspace targets with warnings denied
+ifeq ($(shell command -v cargo),)
+	$(CHECK_BUILD) --target lint .
+else
+	cargo fmt --all -- --check
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+endif
 
 clean: ## Remove database and temp files
 	rm -f net-identity.db net-identity.db-shm net-identity.db-wal

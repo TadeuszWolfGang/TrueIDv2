@@ -217,6 +217,33 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [mappings]
+      summary: Add a manual observation and return the selected mapping
+      description: >
+        An explicit confidence_score overrides the Manual default for this observation.
+        Enabled conflict and alert rules apply. Publication jobs are committed with
+        the observation. The response does not imply downstream delivery.
+      security:
+        - cookieAuth: []
+          csrfToken: []
+        - apiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManualEventRequest'
+      responses:
+        '201':
+          description: The selected owner can differ from the submitted user.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceMapping' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/mappings/{ip}:
     delete:
@@ -237,22 +264,50 @@ paths:
         '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/events:
-    post:
+    get:
       tags: [mappings]
-      summary: Submit manual mapping event
+      summary: List identity observations
+      description: With after_id, return the next unfiltered receipts by increasing integer ID. Check the previous receipt against anchor and keep the first high_water as the upper bound.
       security:
         - cookieAuth: []
-          csrfToken: []
         - apiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ManualEventRequest'
+      parameters:
+        - { in: query, name: after_id, schema: { type: integer, format: int64, minimum: 0 } }
+        - { in: query, name: source, schema: { type: string } }
+        - { in: query, name: ip, schema: { type: string } }
+        - { in: query, name: user, schema: { type: string } }
+        - { in: query, name: since, schema: { type: integer, format: int64 } }
+        - { in: query, name: until, schema: { type: integer, format: int64 } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
       responses:
-        '200': { $ref: '#/components/responses/OkMessage' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '200':
+          description: Matching events newest first, or an ascending receipt page for after_id
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items: { $ref: '#/components/schemas/StoredEvent' }
+                  - type: object
+                    required: [anchor, high_water, data]
+                    properties:
+                      anchor: { type: string }
+                      high_water: { type: integer, format: int64 }
+                      data:
+                        type: array
+                        items:
+                          type: object
+                          required: [id, receipt, timestamp, ip, user, source, raw_data]
+                          properties:
+                            id: { type: integer, format: int64 }
+                            receipt: { type: string }
+                            timestamp: { type: string, format: date-time }
+                            ip: { type: string }
+                            user: { type: string }
+                            source: { type: string }
+                            raw_data: { type: string }
+        '400': { description: Invalid cursor or mixed filters }
+        '409': { description: Cursor ahead of data or missing event in history }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -633,40 +688,47 @@ paths:
   /api/v1/admin/config/source-priority:
     get:
       tags: [system]
-      summary: Get source priority config
+      summary: Read the committed source ranking and confidence defaults
       security:
         - cookieAuth: []
         - apiKeyAuth: []
       responses:
         '200':
-          description: Source priority configuration
+          description: Current configuration with version and VPN rules
           content:
             application/json:
-              schema:
-                type: object
-                additionalProperties: true
+              schema: { $ref: '#/components/schemas/SourcePolicy' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '500': { $ref: '#/components/responses/InternalError' }
+        '500': { description: The stored policy cannot be read or validated }
     put:
       tags: [system]
-      summary: Update source priority config
+      summary: Save the complete source ranking and reselect active owners atomically
+      description: >
+        Higher priority wins. A tie uses event time, then username and stored
+        source name. Supply the version returned by GET to reject stale edits.
+        Omitting vpn preserves the current three VPN rules. Defaults apply to
+        new observations. Existing scores are retained.
       security:
         - cookieAuth: []
           csrfToken: []
+        - apiKeyAuth: []
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              additionalProperties: true
+            schema: { $ref: '#/components/schemas/SourcePolicyUpdate' }
       responses:
-        '200': { $ref: '#/components/responses/OkMessage' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '200':
+          description: Committed configuration with the new version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SourcePolicy' }
+        '400': { description: Missing, duplicate or invalid source or value }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '500': { $ref: '#/components/responses/InternalError' }
+        '409': { description: Stale version. Reload the policy before editing it again. }
+        '500': { description: The policy and mapping update could not be committed }
 
   /api/v2/search:
     get:
@@ -720,6 +782,89 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
 
+  /api/v2/events/stream:
+    get:
+      tags: [mappings]
+      summary: Watch live dashboard events
+      description: >
+        The mapping, conflict and alert SSE events carry JSON with delivery_id
+        (a stable string identifying the broadcast) and event_id (the observation
+        ID, null for a source-down alert). Repeated delivery can occur after a
+        restart. Refresh current state after reconnecting. This stream does not
+        support replay or acknowledgement by individual subscribers.
+      security:
+        - cookieAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Live notifications and heartbeats
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { description: Stream limit reached }
+        '502': { description: Engine stream unavailable }
+
+  /api/v2/import/events:
+    post:
+      tags: [admin]
+      summary: Import current or historical identity observations
+      description: >
+        Each accepted row appends a history event, including repeated deliveries.
+        Both modes update current sessions only within the configured TTL.
+        The server uses one clock reading for the batch. A historical row requires
+        an RFC3339 timestamp. In current mode a missing timestamp uses the batch time.
+        The server validates and commits each row separately. Neither mode creates
+        conflicts, evaluates alerts or queues SSE, SIEM or notification deliveries.
+      security:
+        - cookieAuth: []
+          csrfToken: []
+        - apiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [events]
+              properties:
+                mode: { type: string, enum: [current, historical], default: current }
+                events:
+                  type: array
+                  maxItems: 10000
+                  items:
+                    type: object
+                    required: [ip, user]
+                    properties:
+                      ip: { type: string }
+                      user: { type: string }
+                      source:
+                        type: string
+                        default: Manual
+                        description: An unknown source skips this row.
+                        enum: [Radius, AdLog, DhcpLease, Dhcp, Manual, VpnAnyConnect, VpnGlobalProtect, VpnFortinet, vpn_anyconnect, vpn_globalprotect, vpn_fortinet]
+                      mac: { type: string, nullable: true }
+                      timestamp: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Import counts and validation errors by row
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [imported, history_only, mapping_changes, skipped, errors]
+                properties:
+                  imported: { type: integer, description: Rows committed to history }
+                  history_only: { type: integer, description: Accepted rows ineligible for a live session }
+                  mapping_changes: { type: integer, description: Rows changing the selected owner or its metadata }
+                  skipped: { type: integer }
+                  errors: { type: array, items: { type: string } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { description: Invalid request shape or import mode }
+
   /api/v2/export/mappings:
     get:
       tags: [search]
@@ -728,6 +873,8 @@ paths:
         - cookieAuth: []
         - apiKeyAuth: []
       parameters:
+        - { in: query, name: q, description: Same free text as search, schema: { type: string } }
+        - { in: query, name: cursor, description: Copy x-trueid-next and repeat the same filters and format, schema: { type: string } }
         - in: query
           name: format
           schema: { type: string, enum: [json, csv], default: json }
@@ -753,10 +900,13 @@ paths:
         - $ref: '#/components/parameters/TimelineTo'
       responses:
         '200':
-          description: Export data
+          description: Stream of up to 100000 rows. Truncated attachments use a partial filename.
           headers:
             Content-Disposition:
               description: Attachment filename ending with `.json` or `.csv`.
+              schema: { type: string }
+            x-trueid-next:
+              description: Continuation for this export. Restart on HTTP 409 if the data or query changed.
               schema: { type: string }
             x-trueid-truncated:
               description: Present with value `true` when the export hits the server-side row cap.
@@ -770,7 +920,7 @@ paths:
               schema:
                 type: string
                 description: >
-                  RFC4180 CSV. The `user` column contains the first active user for the mapping,
+                  RFC4180 CSV. The `user` column contains the selected active owner,
                   while `current_users` contains all active users joined with semicolons.
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -785,6 +935,8 @@ paths:
         - cookieAuth: []
         - apiKeyAuth: []
       parameters:
+        - { in: query, name: q, description: Same free text as search, schema: { type: string } }
+        - { in: query, name: cursor, description: Copy x-trueid-next and repeat the same filters and format, schema: { type: string } }
         - in: query
           name: format
           schema: { type: string, enum: [json, csv], default: json }
@@ -801,10 +953,13 @@ paths:
         - $ref: '#/components/parameters/TimelineTo'
       responses:
         '200':
-          description: Export data
+          description: Stream of up to 100000 rows. Truncated attachments use a partial filename.
           headers:
             Content-Disposition:
               description: Attachment filename ending with `.json` or `.csv`.
+              schema: { type: string }
+            x-trueid-next:
+              description: Continuation for this export. Restart on HTTP 409 if the data or query changed.
               schema: { type: string }
             x-trueid-truncated:
               description: Present with value `true` when the export hits the server-side row cap.
@@ -2289,24 +2444,45 @@ paths:
   /health:
     get:
       tags: [system]
-      summary: Health check
+      summary: Web process liveness
       security: []
       responses:
         '200':
-          description: Healthy
+          description: The web server is responding. Empty body. Dependencies are not checked.
+
+  /ready:
+    get:
+      tags: [system]
+      summary: Service readiness
+      description: Checks the local database and migration history, the engine, required listeners, shared key and readability of enabled integration settings. No credentials or diagnostic details are returned.
+      security: []
+      responses:
+        '200':
+          description: Ready for traffic
           content:
             application/json:
               schema:
                 type: object
+                required: [status]
+                additionalProperties: false
                 properties:
-                  status: { type: string, example: ok }
-        '500': { $ref: '#/components/responses/InternalError' }
+                  status: { type: string, enum: [ready] }
+        '503':
+          description: A dependency is unavailable or the probe timed out
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                additionalProperties: false
+                properties:
+                  status: { type: string, enum: [not_ready] }
 
   /metrics:
     get:
       tags: [system]
       summary: Prometheus metrics
-      description: Requires Viewer+ authentication or a static metrics token query parameter.
+      description: Requires Viewer+ authentication or a Bearer token matching METRICS_TOKEN.
       security:
         - cookieAuth: []
         - apiKeyAuth: []
@@ -2315,7 +2491,8 @@ paths:
         - name: token
           in: query
           required: false
-          description: Optional static metrics token configured via METRICS_TOKEN.
+          deprecated: true
+          description: Legacy option. Use the Authorization header to keep credentials out of URLs.
           schema:
             type: string
       responses:
@@ -2343,9 +2520,8 @@ components:
       in: header
       name: X-API-Key
     metricsToken:
-      type: apiKey
-      in: query
-      name: token
+      type: http
+      scheme: bearer
   parameters:
     Id:
       in: path
@@ -2459,6 +2635,45 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
   schemas:
+    SourceRule:
+      type: object
+      additionalProperties: false
+      required: [name, priority, default_confidence]
+      properties:
+        name: { type: string }
+        priority: { type: integer, minimum: 0, maximum: 10 }
+        default_confidence: { type: integer, minimum: 0, maximum: 100 }
+    SourcePolicyUpdate:
+      type: object
+      additionalProperties: false
+      required: [sources]
+      properties:
+        version: { type: integer, format: int64, minimum: 1 }
+        sources:
+          type: array
+          description: Each of the four source names must occur exactly once.
+          minItems: 4
+          maxItems: 4
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/SourceRule' }
+              - properties:
+                  name: { enum: [Radius, AdLog, DhcpLease, Manual] }
+        vpn:
+          type: array
+          description: Include all three VPN sources exactly once, or omit the group.
+          minItems: 3
+          maxItems: 3
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/SourceRule' }
+              - properties:
+                  name: { enum: [VpnAnyConnect, VpnGlobalProtect, VpnFortinet, vpn_anyconnect, vpn_globalprotect, vpn_fortinet] }
+    SourcePolicy:
+      allOf:
+        - { $ref: '#/components/schemas/SourcePolicyUpdate' }
+        - type: object
+          required: [version, vpn]
     ErrorResponse:
       type: object
       properties:
@@ -2504,9 +2719,13 @@ components:
       properties:
         ip: { type: string }
         mac: { type: string, nullable: true }
+        selected_user:
+          type: string
+          nullable: true
+          description: Selected owner of the IP, null for inactive mappings.
         current_users:
           type: array
-          description: Active users observed for this IP from `ip_sessions` aggregation.
+          description: Distinct active users sorted by name. Use `selected_user` for the selected owner.
           items: { type: string }
         last_seen: { type: string, format: date-time }
         source: { type: string }
@@ -2539,9 +2758,21 @@ components:
         source: { type: string }
         timestamp: { type: string, format: date-time }
         raw_data: { type: string }
+        windows_event_id: { type: integer }
+        windows_record_id: { type: string }
+        event_kind: { type: string }
+        outcome: { type: string }
+        agent: { type: string }
+        source_time: { type: string }
+        received_at: { type: string }
+        source_status: { type: string }
+
     MappingsPage:
       type: object
       properties:
+        snapshot:
+          type: string
+          description: Opaque version of the mappings table including selected_user. Discard all pages on change. Excludes independent enrichment tables.
         data:
           type: array
           items: { $ref: '#/components/schemas/DeviceMapping' }
@@ -2695,7 +2926,13 @@ components:
         user_name: { type: string, nullable: true }
         source: { type: string, nullable: true }
         details: { type: string, nullable: true }
-        webhook_status: { type: string, nullable: true }
+        webhook_status:
+          type: string
+          nullable: true
+          description: >
+            Status of the rule webhook only. Values include pending, sent, failed
+            (a retry is scheduled), skipped (suppressed or cancelled) and no_webhook.
+            Older failed deliveries may predate the durable queue.
         webhook_response: { type: string, nullable: true }
         fired_at: { type: string, format: date-time }
     PaginatedAlertHistoryResponse:
@@ -2955,10 +3192,18 @@ components:
         ip: { type: string }
         user: { type: string }
         mac: { type: string, nullable: true }
-        source: { type: string, nullable: true }
+        confidence_score: { type: integer, minimum: 0, maximum: 100 }
     SearchSectionDeviceMapping:
       type: object
       properties:
+        stats:
+          type: object
+          description: Counts for the entire filtered snapshot before pagination
+          properties:
+            active: { type: integer }
+            source_counts:
+              type: object
+              additionalProperties: { type: integer }
         data:
           type: array
           items: { $ref: '#/components/schemas/DeviceMapping' }

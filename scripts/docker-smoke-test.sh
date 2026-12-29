@@ -10,11 +10,13 @@ set -euo pipefail
 IMAGE="${1:-sycope-trueid:latest}"
 RUNTIME="${CONTAINER_RUNTIME:-podman}"  # or "docker"
 CONTAINER="trueid-smoke-$$"
-DATA_DIR=$(mktemp -d)
+TEST_DIR=$(mktemp -d)
+DATA_DIR="$TEST_DIR/data"
+mkdir "$DATA_DIR"
 
 cleanup() {
     $RUNTIME rm -f "$CONTAINER" 2>/dev/null || true
-    rm -rf "$DATA_DIR"
+    rm -rf "$TEST_DIR"
 }
 trap cleanup EXIT
 
@@ -38,7 +40,9 @@ $RUNTIME run -d \
     -v "$DATA_DIR:/app/data" \
     -e DATABASE_URL="sqlite:///app/data/net-identity.db?mode=rwc" \
     -e RUST_LOG=info \
-    -e RADIUS_SECRET="smoke-test-radius-secret" \
+    -e ENGINE_SERVICE_TOKEN="$(openssl rand -hex 32)" \
+    -e CONFIG_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+    -e RADIUS_SECRET="$(openssl rand -hex 32)" \
     -e RADIUS_BIND="0.0.0.0:1813" \
     -e AD_SYSLOG_BIND="0.0.0.0:5514" \
     -e DHCP_SYSLOG_BIND="0.0.0.0:5516" \
@@ -89,19 +93,32 @@ else
     red "Engine startup logs missing"
 fi
 
-# 6. Healthcheck via internal TCP probe
-if $RUNTIME exec "$CONTAINER" /usr/local/bin/trueid-probe tcp 127.0.0.1:9090 2>/dev/null; then
-    green "Admin TCP probe passes inside container"
+# 6. Readiness through the protected internal API
+if $RUNTIME exec "$CONTAINER" /usr/local/bin/trueid-probe engine-ready 127.0.0.1:9090 2>/dev/null; then
+    green "Engine readiness probe passes inside container"
 else
-    red "Admin TCP probe failed"
+    red "Engine readiness probe failed"
 fi
 
 # 7. Container runs as non-root user
 RUNTIME_USER=$($RUNTIME inspect "$CONTAINER" --format '{{.Config.User}}' 2>/dev/null || echo "")
-if [ -n "$RUNTIME_USER" ] && [ "$RUNTIME_USER" != "0" ] && [ "$RUNTIME_USER" != "root" ]; then
+if [[ "$RUNTIME_USER" = 65532 || "$RUNTIME_USER" = 65532:65532 ]]; then
     green "Container runs as non-root user ($RUNTIME_USER)"
 else
-    red "Container user is '$RUNTIME_USER' (expected non-root)"
+    red "Container user is '$RUNTIME_USER' (expected UID 65532)"
+fi
+
+# 8. Missing distro metadata can turn an unsupported OS into an empty scan.
+if "$RUNTIME" cp "$CONTAINER:/etc/lsb-release" "$TEST_DIR/lsb-release" &&
+    grep -Fqx 'DISTRIB_ID=Ubuntu' "$TEST_DIR/lsb-release" &&
+    grep -Fqx 'DISTRIB_RELEASE=24.04' "$TEST_DIR/lsb-release" &&
+    "$RUNTIME" cp "$CONTAINER:/var/lib/dpkg/status" "$TEST_DIR/status" &&
+    awk '/^Package: / {pkg=$2} /^Version: / {seen[pkg]=$2}
+        END {exit !(seen["base-files"] && seen["libc6"] && seen["libgcc-s1"] &&
+                    seen["ca-certificates"] && seen["tzdata"])}' "$TEST_DIR/status"; then
+    green "Ubuntu release and runtime package versions available to scanners"
+else
+    red "Incomplete runtime OS or package metadata"
 fi
 
 echo

@@ -240,9 +240,8 @@ pub(crate) async fn list_channels(
     for row in rows {
         let cfg_enc: String = row.try_get("config_enc").unwrap_or_default();
         let summary = db
-            .decrypt_config_value(&cfg_enc)
+            .decode_channel(row.try_get("channel_type").unwrap_or_default(), &cfg_enc)
             .ok()
-            .and_then(|raw| serde_json::from_str::<ChannelConfig>(&raw).ok())
             .map(|cfg| cfg.summary())
             .unwrap_or_else(|| "Invalid or unavailable config".to_string());
         out.push(map_channel_row(&row, summary));
@@ -398,9 +397,8 @@ pub(crate) async fn get_channel(
     };
     let cfg_enc: String = row.try_get("config_enc").unwrap_or_default();
     let cfg = db
-        .decrypt_config_value(&cfg_enc)
+        .decode_channel(row.try_get("channel_type").unwrap_or_default(), &cfg_enc)
         .ok()
-        .and_then(|raw| serde_json::from_str::<ChannelConfig>(&raw).ok())
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -5,16 +5,18 @@ use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{Row, SqlitePool};
+#[cfg(test)]
+use sqlx::SqlitePool;
+use sqlx::{Row, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use tokio::time::{timeout, Duration};
 use tracing::{info, warn};
-use trueid_common::db::Db;
+
 use trueid_common::model::{AdapterStatus, IdentityEvent};
 
 use crate::conflicts::ConflictRecord;
-use crate::notifications::{AlertPayload, NotificationDispatcher};
+use crate::conflicts::PriorState;
 use crate::webhook_guard::resolve_webhook_target;
 
 /// Alert rule loaded from the `alert_rules` table.
@@ -33,7 +35,7 @@ pub struct AlertRule {
 }
 
 /// Alert instance prepared for delivery and history insert.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertFiring {
     pub rule_id: i64,
     pub rule_name: String,
@@ -44,26 +46,12 @@ pub struct AlertFiring {
     pub user_name: Option<String>,
     pub source: String,
     pub details: String,
+    #[serde(skip)]
     pub webhook_url: Option<String>,
+    #[serde(skip)]
     pub webhook_headers: Option<String>,
     pub action_log: bool,
     pub cooldown_seconds: i64,
-}
-
-/// Alert history row payload.
-#[derive(Debug, Clone)]
-struct AlertHistoryInsert {
-    rule_id: i64,
-    rule_name: String,
-    rule_type: String,
-    severity: String,
-    ip: Option<String>,
-    mac: Option<String>,
-    user_name: Option<String>,
-    source: String,
-    details: String,
-    webhook_status: String,
-    webhook_response: Option<String>,
 }
 
 const SOURCE_DOWN_ADAPTERS: [&str; 6] = [
@@ -252,11 +240,12 @@ pub(crate) fn evaluate_source_down_rules(
     firings
 }
 
-/// Loads enabled alert rules from the database.
-///
-/// Parameters: `pool` - SQLite pool used for query execution.
-/// Returns: enabled rule list.
+#[cfg(test)]
 pub async fn load_rules(pool: &SqlitePool) -> Result<Vec<AlertRule>> {
+    load_rules_in(&mut *pool.acquire().await?).await
+}
+
+pub async fn load_rules_in(conn: &mut SqliteConnection) -> Result<Vec<AlertRule>> {
     let rows = sqlx::query(
         "SELECT id, name, enabled, rule_type, severity, conditions,
                 action_webhook_url, action_webhook_headers, action_log, cooldown_seconds
@@ -264,119 +253,61 @@ pub async fn load_rules(pool: &SqlitePool) -> Result<Vec<AlertRule>> {
          WHERE enabled = true
          ORDER BY id ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
-
-    let mut rules = Vec::with_capacity(rows.len());
-    for row in rows {
-        rules.push(AlertRule {
-            id: row.try_get("id").unwrap_or(0),
-            name: row.try_get("name").unwrap_or_default(),
-            enabled: row.try_get("enabled").unwrap_or(false),
-            rule_type: row.try_get("rule_type").unwrap_or_default(),
-            severity: row
-                .try_get("severity")
-                .unwrap_or_else(|_| "warning".to_string()),
-            conditions: row
-                .try_get::<Option<String>, _>("conditions")
-                .unwrap_or(None),
-            action_webhook_url: row
-                .try_get::<Option<String>, _>("action_webhook_url")
-                .unwrap_or(None),
-            action_webhook_headers: row
-                .try_get::<Option<String>, _>("action_webhook_headers")
-                .unwrap_or(None),
-            action_log: row.try_get("action_log").unwrap_or(true),
-            cooldown_seconds: row.try_get("cooldown_seconds").unwrap_or(300),
-        });
-    }
-    Ok(rules)
+    rows.into_iter()
+        .map(|row| {
+            Ok(AlertRule {
+                id: row.try_get("id")?,
+                name: row.try_get("name")?,
+                enabled: row.try_get("enabled")?,
+                rule_type: row.try_get("rule_type")?,
+                severity: row.try_get("severity")?,
+                conditions: row.try_get("conditions")?,
+                action_webhook_url: row.try_get("action_webhook_url")?,
+                action_webhook_headers: row.try_get("action_webhook_headers")?,
+                action_log: row.try_get("action_log")?,
+                cooldown_seconds: row.try_get("cooldown_seconds")?,
+            })
+        })
+        .collect()
 }
 
-/// Evaluates a single event against all rules and returns firings.
-///
-/// Parameters: `pool` - SQLite pool, `event` - incoming event,
-/// `conflicts` - conflicts detected for this event, `rules` - enabled rules.
-/// Returns: list of firings that should be processed.
+#[cfg(test)]
 pub async fn evaluate_event(
     pool: &SqlitePool,
     event: &IdentityEvent,
     conflicts: &[ConflictRecord],
     rules: &[AlertRule],
 ) -> Vec<AlertFiring> {
+    let before = PriorState::read(&mut pool.acquire().await.unwrap(), event, Utc::now(), true)
+        .await
+        .unwrap();
+    evaluate(event, conflicts, rules, &before, Some(&event.user))
+}
+
+/// A conflicting observation need not have changed the selected user.
+pub fn evaluate(
+    event: &IdentityEvent,
+    conflicts: &[ConflictRecord],
+    rules: &[AlertRule],
+    before: &PriorState,
+    selected: Option<&str>,
+) -> Vec<AlertFiring> {
     let mut firings = Vec::new();
     let ip = event.ip.to_string();
     let source = format!("{:?}", event.source);
-
-    let current_user = match sqlx::query("SELECT user FROM mappings WHERE ip = ?")
-        .bind(&ip)
-        .fetch_optional(pool)
-        .await
-    {
-        Ok(Some(row)) => row.try_get::<String, _>("user").ok(),
-        Ok(None) => None,
-        Err(e) => {
-            warn!(error = %e, ip = %ip, "Alert evaluate: failed to read current mapping");
-            None
-        }
-    };
-
-    let active_mac_count = if let Some(mac) = event.mac.as_ref() {
-        match sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM mappings WHERE mac = ? AND is_active = true",
-        )
-        .bind(mac)
-        .fetch_one(pool)
-        .await
-        {
-            Ok(v) => Some(v),
-            Err(e) => {
-                warn!(error = %e, mac = %mac, "Alert evaluate: failed to count active MAC mappings");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let subnet_prefix = match event.ip {
-        std::net::IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            format!("{}.{}.{}.%", octets[0], octets[1], octets[2])
-        }
-        std::net::IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            format!("{:x}:{:x}:{:x}:{:x}:%", seg[0], seg[1], seg[2], seg[3])
-        }
-    };
-    let subnet_is_new =
-        match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mappings WHERE ip LIKE ?")
-            .bind(subnet_prefix)
-            .fetch_one(pool)
-            .await
-        {
-            Ok(v) => Some(v == 0),
-            Err(e) => {
-                warn!(error = %e, ip = %ip, "Alert evaluate: failed subnet query");
-                None
-            }
-        };
-
     for rule in rules {
         let should_fire = match rule.rule_type.as_str() {
-            "new_mac" => event.mac.is_some() && active_mac_count.unwrap_or(1) == 0,
+            "new_mac" => before.new_mac(event),
             "ip_conflict" => conflicts
                 .iter()
                 .any(|c| c.conflict_type == "ip_user_change" || c.conflict_type == "duplicate_mac"),
-            "user_change" => current_user
-                .as_ref()
-                .map(|u| u != &event.user)
-                .unwrap_or(false),
-            "new_subnet" => subnet_is_new.unwrap_or(false),
-            "source_down" => {
-                // TODO: implement source_down via background health check.
-                false
+            "user_change" => {
+                selected == Some(event.user.as_str())
+                    && before.owner.as_ref().is_some_and(|old| old != &event.user)
             }
+            "new_subnet" => before.new_subnet,
             _ => false,
         };
 
@@ -415,168 +346,91 @@ pub async fn evaluate_event(
     firings
 }
 
-/// Fires a single alert and records history with webhook delivery metadata.
-///
-/// Parameters: `db` - database handle, `http_client` - shared HTTP client, `dispatcher` - notification dispatcher, `firing` - alert firing payload.
-/// Returns: operation result.
-pub async fn fire_alert(
-    db: &Db,
-    http_client: &reqwest::Client,
-    dispatcher: &NotificationDispatcher,
-    firing: &AlertFiring,
-) {
-    if is_on_cooldown(db.pool(), firing).await {
-        if firing.action_log {
-            let _ = insert_alert_history(
-                db.pool(),
-                AlertHistoryInsert {
-                    rule_id: firing.rule_id,
-                    rule_name: firing.rule_name.clone(),
-                    rule_type: firing.rule_type.clone(),
-                    severity: firing.severity.clone(),
-                    ip: firing.ip.clone(),
-                    mac: firing.mac.clone(),
-                    user_name: firing.user_name.clone(),
-                    source: firing.source.clone(),
-                    details: firing.details.clone(),
-                    webhook_status: "skipped".to_string(),
-                    webhook_response: None,
-                },
-            )
-            .await;
-        }
-        return;
-    }
+/// Reserve a cooldown slot under the same writer lock as all destinations.
+/// A rejected candidate cannot advance the stored time.
+async fn reserve(conn: &mut SqliteConnection, f: &AlertFiring, now: DateTime<Utc>) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO alert_cooldowns(rule_id,ip,mac,username,source,last_ms)
+         VALUES (?,?,?,?,?,?)
+         ON CONFLICT(rule_id,ip,mac,username,source) DO UPDATE SET last_ms=excluded.last_ms
+         WHERE ?7=0 OR last_ms <= excluded.last_ms - ?7",
+    )
+    .bind(f.rule_id)
+    .bind(f.ip.as_deref().unwrap_or_default())
+    .bind(f.mac.as_deref().unwrap_or_default())
+    .bind(f.user_name.as_deref().unwrap_or_default())
+    .bind(&f.source)
+    .bind(now.timestamp_millis())
+    .bind(f.cooldown_seconds.clamp(0, 86400) * 1000)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
 
-    let (status, response) = match firing.webhook_url.as_deref() {
-        None | Some("") => ("no_webhook".to_string(), None),
-        Some(url) => send_webhook(http_client, url, firing).await,
+pub struct AlertDecision {
+    pub publish: bool,
+    pub history_id: Option<i64>,
+}
+
+pub async fn record(
+    conn: &mut SqliteConnection,
+    f: &AlertFiring,
+    event_id: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<AlertDecision> {
+    let publish = reserve(conn, f, now).await?;
+    let status = if !publish {
+        "skipped"
+    } else if f.webhook_url.as_ref().is_some_and(|v| !v.is_empty()) {
+        "pending"
+    } else {
+        "no_webhook"
     };
-
-    let history_id = if firing.action_log {
-        insert_alert_history(
-            db.pool(),
-            AlertHistoryInsert {
-                rule_id: firing.rule_id,
-                rule_name: firing.rule_name.clone(),
-                rule_type: firing.rule_type.clone(),
-                severity: firing.severity.clone(),
-                ip: firing.ip.clone(),
-                mac: firing.mac.clone(),
-                user_name: firing.user_name.clone(),
-                source: firing.source.clone(),
-                details: firing.details.clone(),
-                webhook_status: status,
-                webhook_response: response,
-            },
-        )
-        .await
-        .ok()
+    let history_id = if f.action_log {
+        Some(sqlx::query_scalar(
+            "INSERT INTO alert_history (rule_id,rule_name,rule_type,severity,ip,mac,user_name,source,details,
+                webhook_status,fired_at,event_id)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id")
+            .bind(f.rule_id).bind(&f.rule_name).bind(&f.rule_type).bind(&f.severity)
+            .bind(&f.ip).bind(&f.mac).bind(&f.user_name).bind(&f.source).bind(&f.details)
+            .bind(status).bind(now).bind(event_id).fetch_one(conn).await?)
     } else {
         None
     };
-    let payload = AlertPayload {
-        rule_name: firing.rule_name.clone(),
-        rule_type: firing.rule_type.clone(),
-        severity: firing.severity.clone(),
-        ip: firing.ip.clone(),
-        user: firing.user_name.clone(),
-        details: firing.details.clone(),
-        timestamp: Utc::now(),
-    };
-    for result in dispatcher
-        .dispatch_alert(firing.rule_id, &payload, history_id)
-        .await
-    {
-        if let Err(err) = result.outcome {
-            warn!(
-                channel = %result.channel_name,
-                error = %err,
-                "Notification delivery failed"
-            );
-        }
-    }
-}
-
-/// Checks whether a rule+IP pair is on cooldown.
-///
-/// Parameters: `pool` - SQLite pool, `firing` - alert candidate.
-/// Returns: `true` when alert should be suppressed.
-async fn is_on_cooldown(pool: &SqlitePool, firing: &AlertFiring) -> bool {
-    let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM alert_history
-         WHERE rule_id = ?
-           AND COALESCE(ip, '') = ?
-           AND COALESCE(mac, '') = ?
-           AND COALESCE(user_name, '') = ?
-           AND COALESCE(source, '') = ?
-           AND fired_at > datetime('now', '-' || ? || ' seconds')",
-    )
-    .bind(firing.rule_id)
-    .bind(firing.ip.as_deref().unwrap_or(""))
-    .bind(firing.mac.as_deref().unwrap_or(""))
-    .bind(firing.user_name.as_deref().unwrap_or(""))
-    .bind(&firing.source)
-    .bind(firing.cooldown_seconds.clamp(0, 86_400))
-    .fetch_one(pool)
-    .await;
-
-    match count {
-        Ok(v) => v > 0,
-        Err(e) => {
-            warn!(error = %e, rule_id = firing.rule_id, "Alert cooldown check failed");
-            false
-        }
-    }
+    Ok(AlertDecision {
+        publish,
+        history_id,
+    })
 }
 
 /// Sends webhook for a single firing with a strict 5-second timeout.
 ///
 /// Parameters: `client` - HTTP client, `url` - webhook URL, `firing` - alert data.
 /// Returns: `(webhook_status, webhook_response)` for history storage.
-async fn send_webhook(
+pub async fn send_webhook(
     client: &reqwest::Client,
     url: &str,
     firing: &AlertFiring,
+    delivery_id: &str,
+    created_at: DateTime<Utc>,
 ) -> (String, Option<String>) {
     let resolved_target = match resolve_webhook_target(url).await {
         Ok(target) => target,
         Err(err) => {
-            warn!(url = %url, error = %err, "Alert webhook destination rejected");
+            warn!("Alert webhook destination rejected");
             return ("failed".to_string(), Some(truncate_to_500(err)));
         }
     };
-    let details_json = serde_json::from_str::<Value>(&firing.details)
-        .unwrap_or_else(|_| json!({ "raw": firing.details }));
-    let payload = json!({
-        "alert": firing.rule_name,
-        "type": firing.rule_type,
-        "severity": firing.severity,
-        "ip": firing.ip,
-        "user": firing.user_name,
-        "mac": firing.mac,
-        "source": firing.source,
-        "details": details_json,
-        "timestamp": Utc::now().to_rfc3339(),
-    });
-
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if let Some(extra) = build_extra_headers(firing.webhook_headers.as_deref()) {
-        for (key, value) in extra {
-            headers.insert(key, value);
-        }
-    }
-
     let pinned_client = if resolved_target.requires_dns_pinning {
         match reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(&resolved_target.host, &resolved_target.addrs)
             .build()
         {
             Ok(pinned) => Some(pinned),
             Err(err) => {
-                warn!(url = %url, error = %err, "Alert webhook pinned client build failed");
+                warn!("Alert webhook pinned client build failed");
                 return (
                     "failed".to_string(),
                     Some(truncate_to_500(format!(
@@ -588,35 +442,69 @@ async fn send_webhook(
     } else {
         None
     };
-    let request = pinned_client
-        .as_ref()
-        .unwrap_or(client)
-        .post(url)
+    let request = pinned_client.as_ref().unwrap_or(client).post(url);
+    post_alert(request, firing, delivery_id, created_at).await
+}
+
+async fn post_alert(
+    request: reqwest::RequestBuilder,
+    firing: &AlertFiring,
+    delivery_id: &str,
+    created_at: DateTime<Utc>,
+) -> (String, Option<String>) {
+    let details_json = serde_json::from_str::<Value>(&firing.details)
+        .unwrap_or_else(|_| json!({ "raw": firing.details }));
+    let payload = json!({
+        "alert": firing.rule_name,
+        "type": firing.rule_type,
+        "severity": firing.severity,
+        "ip": firing.ip,
+        "user": firing.user_name,
+        "mac": firing.mac,
+        "source": firing.source,
+        "details": details_json,
+        "timestamp": created_at.to_rfc3339(),
+        "delivery_id":delivery_id,
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(extra) = build_extra_headers(firing.webhook_headers.as_deref()) {
+        for (key, value) in extra {
+            headers.insert(key, value);
+        }
+    }
+
+    let request = request
         .headers(headers)
+        .header("Idempotency-Key", delivery_id)
         .json(&payload);
     let response = timeout(Duration::from_secs(5), request.send()).await;
 
     match response {
+        Ok(Ok(resp)) if !resp.status().is_success() => {
+            ("failed".into(), Some(format!("HTTP {}", resp.status())))
+        }
         Ok(Ok(resp)) => {
             let body = match timeout(Duration::from_secs(5), resp.text()).await {
                 Ok(Ok(text)) => truncate_response(text),
-                Ok(Err(e)) => {
-                    warn!(error = %e, url = %url, "Alert webhook response read failed");
+                Ok(Err(_)) => {
+                    warn!("Alert webhook response read failed");
                     None
                 }
                 Err(_) => {
-                    warn!(url = %url, "Alert webhook response timeout");
+                    warn!("Alert webhook response timeout");
                     None
                 }
             };
             ("sent".to_string(), body)
         }
         Ok(Err(e)) => {
-            warn!(error = %e, url = %url, "Alert webhook send failed");
+            warn!("Alert webhook send failed");
             ("failed".to_string(), Some(truncate_to_500(e.to_string())))
         }
         Err(_) => {
-            warn!(url = %url, "Alert webhook timeout");
+            warn!("Alert webhook timeout");
             ("failed".to_string(), Some("timeout".to_string()))
         }
     }
@@ -640,7 +528,7 @@ fn build_extra_headers(raw: Option<&str>) -> Option<Vec<(HeaderName, HeaderValue
         let Ok(name) = HeaderName::from_str(k) else {
             continue;
         };
-        if name == HOST {
+        if name == HOST || name == "idempotency-key" {
             continue;
         }
         let Ok(val) = HeaderValue::from_str(vs) else {
@@ -649,34 +537,6 @@ fn build_extra_headers(raw: Option<&str>) -> Option<Vec<(HeaderName, HeaderValue
         headers.push((name, val));
     }
     Some(headers)
-}
-
-/// Inserts one alert history row.
-///
-/// Parameters: `pool` - SQLite pool, `entry` - history payload.
-/// Returns: inserted history ID.
-async fn insert_alert_history(pool: &SqlitePool, entry: AlertHistoryInsert) -> Result<i64> {
-    let result = sqlx::query(
-        "INSERT INTO alert_history (
-            rule_id, rule_name, rule_type, severity,
-            ip, mac, user_name, source, details,
-            webhook_status, webhook_response
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(entry.rule_id)
-    .bind(entry.rule_name)
-    .bind(entry.rule_type)
-    .bind(entry.severity)
-    .bind(entry.ip)
-    .bind(entry.mac)
-    .bind(entry.user_name)
-    .bind(entry.source)
-    .bind(entry.details)
-    .bind(entry.webhook_status)
-    .bind(entry.webhook_response)
-    .execute(pool)
-    .await?;
-    Ok(result.last_insert_rowid())
 }
 
 /// Truncates response body text to 500 characters for DB storage.
@@ -732,13 +592,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_retries_send_one_id_and_one_timestamp_after_lost_success() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let sink = sink.clone();
+                async move {
+                    let mut requests = sink.lock().unwrap();
+                    let keys: Vec<_> = headers
+                        .get_all("idempotency-key")
+                        .iter()
+                        .map(|h| h.to_str().unwrap().to_owned())
+                        .collect();
+                    requests.push((keys, body));
+                    if requests.len() == 1 {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut firing = sample_firing();
+        firing.webhook_headers = Some(r#"{"Idempotency-Key":"override"}"#.into());
+        let created = Utc::now();
+        for expected in ["failed", "sent"] {
+            let (status, _) = post_alert(client.post(&url), &firing, "stable-id", created).await;
+            assert_eq!(status, expected);
+        }
+        task.abort();
+        let requests = received.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(requests[0].0, ["stable-id"]);
+        assert_eq!(requests[0].1["delivery_id"], "stable-id");
+    }
+
+    #[tokio::test]
     async fn test_send_webhook_blocks_loopback_destination() {
         let client = reqwest::Client::builder()
             .build()
             .expect("build client failed");
         let firing = sample_firing();
-        let (status, response) =
-            send_webhook(&client, "http://127.0.0.1:18080/hook", &firing).await;
+        let (status, response) = send_webhook(
+            &client,
+            "http://127.0.0.1:18080/hook",
+            &firing,
+            "test",
+            Utc::now(),
+        )
+        .await;
 
         assert_eq!(status, "failed");
         assert!(
@@ -759,35 +670,25 @@ mod tests {
         .execute(db.pool())
         .await
         .expect("insert alert rule failed");
-        sqlx::query(
-            "INSERT INTO alert_history (
-                rule_id, rule_name, rule_type, severity, ip, mac, user_name, source, details, webhook_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(1_i64)
-        .bind("test-rule")
-        .bind("new_mac")
-        .bind("warning")
-        .bind("")
-        .bind("AA:BB:CC:DD:EE:FF")
-        .bind("alice")
-        .bind("AdLog")
-        .bind("{}")
-        .bind("sent")
-        .execute(db.pool())
-        .await
-        .expect("insert alert history failed");
-
         let mut firing = sample_firing();
+        assert!(
+            reserve(&mut db.pool().acquire().await.unwrap(), &firing, Utc::now())
+                .await
+                .unwrap()
+        );
         firing.user_name = Some("bob".to_string());
         assert!(
-            !is_on_cooldown(db.pool(), &firing).await,
+            reserve(&mut db.pool().acquire().await.unwrap(), &firing, Utc::now())
+                .await
+                .unwrap(),
             "different user should not share cooldown bucket"
         );
 
         firing.user_name = Some("alice".to_string());
         assert!(
-            is_on_cooldown(db.pool(), &firing).await,
+            !reserve(&mut db.pool().acquire().await.unwrap(), &firing, Utc::now())
+                .await
+                .unwrap(),
             "same rule/user/mac/source should stay on cooldown"
         );
     }
@@ -1337,29 +1238,17 @@ mod tests {
         .execute(db.pool())
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO alert_history (
-                rule_id, rule_name, rule_type, severity, ip, mac, user_name, source, details, webhook_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(1_i64)
-        .bind("test-rule")
-        .bind("new_mac")
-        .bind("warning")
-        .bind("")
-        .bind("AA:BB:CC:DD:EE:FF")
-        .bind("alice")
-        .bind("AdLog")
-        .bind("{}")
-        .bind("sent")
-        .execute(db.pool())
-        .await
-        .unwrap();
-
         let mut firing = sample_firing();
+        assert!(
+            reserve(&mut db.pool().acquire().await.unwrap(), &firing, Utc::now())
+                .await
+                .unwrap()
+        );
         firing.source = "Radius".to_string();
         assert!(
-            !is_on_cooldown(db.pool(), &firing).await,
+            reserve(&mut db.pool().acquire().await.unwrap(), &firing, Utc::now())
+                .await
+                .unwrap(),
             "different source should not share cooldown bucket"
         );
     }
@@ -1374,29 +1263,17 @@ mod tests {
         .execute(db.pool())
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO alert_history (
-                rule_id, rule_name, rule_type, severity, ip, mac, user_name, source, details, webhook_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(1_i64)
-        .bind("test-rule")
-        .bind("new_mac")
-        .bind("warning")
-        .bind("")
-        .bind("AA:BB:CC:DD:EE:FF")
-        .bind("alice")
-        .bind("AdLog")
-        .bind("{}")
-        .bind("sent")
-        .execute(db.pool())
-        .await
-        .unwrap();
-
         let mut firing = sample_firing();
+        assert!(
+            reserve(&mut db.pool().acquire().await.unwrap(), &firing, Utc::now())
+                .await
+                .unwrap()
+        );
         firing.mac = Some("11:22:33:44:55:66".to_string());
         assert!(
-            !is_on_cooldown(db.pool(), &firing).await,
+            reserve(&mut db.pool().acquire().await.unwrap(), &firing, Utc::now())
+                .await
+                .unwrap(),
             "different MAC should not share cooldown bucket"
         );
     }

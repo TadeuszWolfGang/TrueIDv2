@@ -31,6 +31,7 @@ EVENT_INDEX_FIELDS = [
     {"name": "hostname", "type": "STRING"},
     {"name": "vendor", "type": "STRING"},
     {"name": "details", "type": "STRING"},
+    {"name": "event_id", "type": "STRING"},
 ]
 
 

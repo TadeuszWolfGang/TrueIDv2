@@ -176,8 +176,9 @@ async function loadSubnetsTab() {
           }
           box.innerHTML = '<table><thead><tr><th>IP</th><th>User</th><th>MAC</th><th>Source</th><th>Last Seen</th></tr></thead><tbody>' +
             rows.map(function (m) {
-              var user = Array.isArray(m.current_users) && m.current_users.length ? m.current_users.join(', ') : (m.user || '-');
-              var primary = Array.isArray(m.current_users) && m.current_users.length ? m.current_users[0] : (m.user || '');
+              var users = mappingUsers(m);
+              var user = users.join(', ') || '-';
+              var primary = users[0] || '';
               return '<tr>' +
                 '<td><a href="#" class="ip-link" data-network-action="timeline" data-timeline-type="ip" data-timeline-value="' + escapeHtml(m.ip || '') + '">' + escapeHtml(m.ip || '-') + '</a></td>' +
                 '<td><a href="#" class="ip-link" data-network-action="timeline" data-timeline-type="user" data-timeline-value="' + escapeHtml(primary) + '">' + escapeHtml(user) + '</a></td>' +

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use tower_http::services::ServeDir;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use trueid_common::model::UserRole;
 use trueid_common::{env_or_default, parse_socket_addr};
 use trueid_web::{
     auth::JwtConfig, build_router, helpers, rate_limit, security_headers_layer, AppState,
@@ -37,6 +36,7 @@ async fn main() -> Result<()> {
         .map(|v| v == "true")
         .unwrap_or(false);
 
+    let encryption_key = trueid_common::db::parse_encryption_key();
     if dev_mode {
         warn!("DEV MODE ENABLED — relaxed security (ephemeral JWT secret, XFF trusted, session IP binding disabled). NEVER use in production; see docs/DEPLOYMENT.md.");
     } else {
@@ -50,9 +50,8 @@ async fn main() -> Result<()> {
             error!("FATAL: ENGINE_SERVICE_TOKEN must be set and at least 32 chars in production. See docs/DEPLOYMENT.md (secrets).");
             std::process::exit(1);
         }
-        let cek = std::env::var("CONFIG_ENCRYPTION_KEY").unwrap_or_default();
-        if cek.len() != 64 || !cek.chars().all(|c| c.is_ascii_hexdigit()) {
-            error!("FATAL: CONFIG_ENCRYPTION_KEY must be 64 hex chars (32 bytes) in production. See docs/DEPLOYMENT.md (secrets).");
+        if encryption_key.is_none() {
+            error!("FATAL: Provide a valid CONFIG_ENCRYPTION_KEY or CONFIG_ENCRYPTION_KEY_FILE before starting web.");
             std::process::exit(1);
         }
         info!("Production mode: all required secrets verified.");
@@ -86,61 +85,52 @@ async fn main() -> Result<()> {
     }
     let engine_url = env_or_default("ENGINE_API_URL", DEFAULT_ENGINE_URL);
 
-    info!(db_url = %db_url, "Initializing database (read-only dashboard)");
-    let db = match trueid_common::db::init_db(&db_url).await {
+    info!("Opening database and verifying engine migrations");
+    // Auth and connector fixtures run a standalone loopback-only process against
+    // a newly allocated file. Never migrate an existing database from web.
+    let standalone = std::env::var("TRUEID_EMPTY_WEB_FIXTURE").as_deref() == Ok("1");
+    let opened = if standalone {
+        let path = db_url
+            .strip_prefix("sqlite://")
+            .and_then(|v| v.strip_suffix("?mode=rwc"))
+            .ok_or_else(|| anyhow::anyhow!("Standalone fixture needs a local SQLite file"))?;
+        anyhow::ensure!(
+            http_addr.ip().is_loopback() && std::fs::metadata(path)?.len() == 0,
+            "Expected an empty loopback fixture"
+        );
+        trueid_common::db::init_db_with_key(&db_url, encryption_key).await
+    } else {
+        trueid_common::db::open_web_db(&db_url, encryption_key).await
+    };
+    let db = match opened {
         Ok(d) => {
             info!("Database connected successfully");
 
             // ── Admin bootstrap ──────────────────────────────
-            match d.count_users().await {
-                Ok(0) => {
-                    let admin_user = std::env::var("TRUEID_ADMIN_USER").unwrap_or_default();
-                    let admin_pass = std::env::var("TRUEID_ADMIN_PASS").unwrap_or_default();
-                    if !admin_user.is_empty() && !admin_pass.is_empty() {
-                        if admin_pass.len() < 12 {
-                            error!("FATAL: TRUEID_ADMIN_PASS must be at least 12 characters.");
-                            std::process::exit(1);
-                        }
-                        match d
-                            .create_user(&admin_user, &admin_pass, UserRole::Admin)
-                            .await
-                        {
-                            Ok(user) => {
-                                if !dev_mode {
-                                    let _ = d.set_force_password_change(user.id, true).await;
-                                }
-                                helpers::audit_principal(
-                                    &d,
-                                    Some(user.id),
-                                    &admin_user,
-                                    "system",
-                                    "bootstrap_admin_created",
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                )
-                                .await;
-                                info!(
-                                    "Bootstrap: Created initial admin user '{}'. Password change required on first login.",
-                                    admin_user
-                                );
-                            }
-                            Err(e) => {
-                                error!("Failed to create bootstrap admin: {e:#}");
-                            }
-                        }
-                    } else {
-                        warn!(
-                            "No users in database and TRUEID_ADMIN_USER/TRUEID_ADMIN_PASS not set. \
-                             Authentication will be non-functional until an admin is bootstrapped."
-                        );
-                    }
+            if d.count_users().await? == 0 {
+                let admin_user = std::env::var("TRUEID_ADMIN_USER").unwrap_or_default();
+                let admin_pass = std::env::var("TRUEID_ADMIN_PASS").unwrap_or_default();
+                if let Some(id) = d
+                    .bootstrap_admin(&admin_user, &admin_pass, !dev_mode)
+                    .await?
+                {
+                    helpers::audit_principal(
+                        &d,
+                        helpers::AuditPrincipal {
+                            user_id: Some(id),
+                            username: &admin_user,
+                            principal_type: "system",
+                        },
+                        "bootstrap_admin_created",
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                    info!("Created initial administrator");
                 }
-                Ok(_) => { /* normal startup, users already exist */ }
-                Err(e) => warn!("Could not count users during bootstrap: {e:#}"),
             }
-
             Some(Arc::new(d))
         }
         Err(e) => {
@@ -266,7 +256,7 @@ async fn main() -> Result<()> {
                 .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await?;
         }
-        _ => {
+        (None, None) => {
             if !dev_mode {
                 warn!("TLS_CERT/TLS_KEY not set — serving plain HTTP. Use a reverse proxy with TLS in production.");
             }
@@ -279,6 +269,7 @@ async fn main() -> Result<()> {
             .with_graceful_shutdown(shutdown_signal())
             .await?;
         }
+        _ => anyhow::bail!("TLS_CERT and TLS_KEY must be configured together"),
     }
 
     info!("Web server stopped");

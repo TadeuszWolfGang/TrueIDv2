@@ -1,0 +1,66 @@
+# syntax=docker/dockerfile:1
+ARG RUST_VERSION=1.95.0
+FROM rust:${RUST_VERSION}-bookworm AS source
+WORKDIR /src
+ENV CARGO_PROFILE_DEV_DEBUG=0
+COPY Cargo.toml Cargo.lock rust-toolchain.toml Makefile ./
+COPY apps/ apps/
+COPY crates/ crates/
+COPY tests/ tests/
+
+FROM source AS lint
+COPY scripts/supervision/ scripts/supervision/
+COPY scripts/ci-live-auth-acceptance.py scripts/
+COPY .github/workflows/sycope-acceptance.yml .github/workflows/python-dependency-audit.yml .github/workflows/
+COPY .github/scripts/scan-sdk-image.py .github/scripts/
+RUN rustup component add clippy rustfmt
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=trueid-checks,target=/src/target,sharing=locked make lint
+
+FROM source AS workspace-tests
+# API contract tests read the specification at runtime.
+COPY docs/openapi.yaml docs/openapi.yaml
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=trueid-checks,target=/src/target,sharing=locked make test
+
+FROM source AS build
+# Build the two test executables together with web for the same TLS features
+# as live-auth-acceptance. Select this build's artifacts, never a target glob.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=trueid-checks,target=/src/target,sharing=locked <<'BUILD'
+set -eu
+cargo build --quiet --locked -p trueid-web --bin trueid-web
+cargo test --quiet --locked --no-run --tests --message-format=json-render-diagnostics \
+    -p trueid-integration-tests -p trueid-web > /tmp/artifacts
+mkdir bin
+cp target/debug/trueid-web bin/
+python3 - <<'PY'
+import json
+import shutil
+
+expected = {"auth_integration", "rbac_matrix"}
+with open("/tmp/artifacts") as records:
+    for line in records:
+        record = json.loads(line)
+        if record["reason"] != "compiler-artifact" or record["target"]["kind"] != ["test"]:
+            continue
+        name = record["target"]["name"]
+        if name in expected:
+            shutil.copy(record["executable"], "bin/" + name)
+            expected.remove(name)
+if expected:
+    raise SystemExit(f"Missing test binaries: {sorted(expected)}")
+PY
+BUILD
+
+FROM rust:${RUST_VERSION}-bookworm AS integration
+WORKDIR /src
+COPY --from=build /src/bin/ bin/
+COPY crates/common/migrations/ crates/common/migrations/
+COPY apps/web/assets/ apps/web/assets/
+COPY scripts/check_integration.py scripts/test_check_integration.py \
+     scripts/live_auth_fixture.py scripts/run-live-auth-acceptance.py scripts/
+USER 65532:65532
+RUN --network=none test -x bin/auth_integration && test -x bin/rbac_matrix && test -x bin/trueid-web && \
+    python3 -IB -m unittest discover -v -s scripts -p test_check_integration.py
+CMD ["python3", "-IB", "scripts/check_integration.py"]

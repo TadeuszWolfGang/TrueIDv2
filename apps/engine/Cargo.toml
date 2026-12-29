@@ -1,4 +1,5 @@
 [package]
+default-run = "trueid-engine"
 name = "trueid-engine"
 version = "0.8.0"
 edition = "2021"
@@ -24,7 +25,7 @@ once_cell = { workspace = true }
 futures = "0.3"
 csv = "1"
 dotenvy = "0.15"
-rustls = { version = "0.23", features = ["ring"] }
+rustls = "0.23"
 tokio-rustls = "0.26"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "rustls"] }
 snmp = "0.2"
@@ -34,5 +35,6 @@ maxminddb = "0.33"
 hickory-resolver = { version = "0.26.1", features = ["tokio", "system-config"] }
 
 [dev-dependencies]
+net-identity-agent = { path = "../../crates/agent" }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

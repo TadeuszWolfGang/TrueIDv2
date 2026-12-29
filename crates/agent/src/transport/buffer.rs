@@ -1,67 +1,103 @@
-//! Fixed-capacity ring buffer for offline event buffering.
+//! One accounting boundary shared by both Event Log subscriptions.
+//! An admission lives through parsing, queueing and the engine's commit receipt.
+use std::sync::{Arc, Mutex};
 
-use std::collections::VecDeque;
+pub const MAX_XML_BYTES: u32 = 128 * 1024;
+pub const MAX_RAW_SLOTS: usize = 32;
+pub const MAX_EVENTS: usize = 1024;
 
-/// Ring buffer that drops the oldest entry when full.
-pub struct RingBuffer {
-    inner: VecDeque<Vec<u8>>,
-    capacity: usize,
-    dropped: u64,
+#[derive(Default, Debug, Copy, Clone)]
+pub struct Counts {
+    pub received: u64,
+    pub pending: u64,
+    pub sent: u64,
+    pub dropped: u64,
+    pub retries: u64,
+    pub peak_pending: u64,
 }
 
-impl RingBuffer {
-    /// Creates a new ring buffer with the given capacity.
-    ///
-    /// Parameters: `capacity` - maximum number of entries.
-    /// Returns: empty `RingBuffer`.
-    pub fn new(capacity: usize) -> Self {
+pub struct SenderStats {
+    cap: u64,
+    counts: Mutex<Counts>,
+}
+
+impl SenderStats {
+    pub fn new(cap: usize) -> Self {
         Self {
-            inner: VecDeque::with_capacity(capacity),
-            capacity,
-            dropped: 0,
+            cap: cap.min(MAX_EVENTS) as u64,
+            counts: Mutex::default(),
         }
     }
-
-    /// Pushes a framed message into the buffer, dropping the oldest if full.
-    ///
-    /// Parameters: `data` - framed syslog bytes.
-    pub fn push(&mut self, data: Vec<u8>) {
-        if self.inner.len() >= self.capacity {
-            self.inner.pop_front();
-            self.dropped += 1;
+    pub fn snapshot(&self) -> Counts {
+        *self.counts.lock().unwrap()
+    }
+    /// Full sources keep their cursor on the next record. A stalled poll
+    /// must neither count that record as received nor charge it as a drop.
+    pub fn try_admit(self: &Arc<Self>) -> Option<Ticket> {
+        let mut c = self.counts.lock().unwrap();
+        if c.pending >= self.cap {
+            return None;
         }
-        self.inner.push_back(data);
+        c.received += 1;
+        c.pending += 1;
+        c.peak_pending = c.peak_pending.max(c.pending);
+        Some(Ticket {
+            stats: self.clone(),
+            sent: false,
+        })
     }
+}
 
-    /// Drains all buffered messages for flushing after reconnect.
-    ///
-    /// Parameters: none.
-    /// Returns: iterator over buffered byte vectors.
-    pub fn drain(&mut self) -> std::collections::vec_deque::Drain<'_, Vec<u8>> {
-        self.inner.drain(..)
+pub struct Ticket {
+    stats: Arc<SenderStats>,
+    sent: bool,
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut c = self.stats.counts.lock().unwrap();
+        c.pending -= 1;
+        if self.sent {
+            c.sent += 1;
+        } else {
+            c.dropped += 1;
+        }
     }
+}
 
-    /// Returns the number of messages currently buffered.
-    ///
-    /// Parameters: none.
-    /// Returns: count of buffered entries.
-    pub fn len(&self) -> usize {
-        self.inner.len()
+pub struct PendingDelivery {
+    pub bytes: Vec<u8>,
+    pub(crate) id: String,
+}
+
+pub struct Frame {
+    pub(crate) bytes: Vec<u8>,
+    delivery: Option<(String, Ticket)>,
+}
+
+impl Frame {
+    pub fn observation(message: PendingDelivery, ticket: Ticket) -> Self {
+        Self {
+            bytes: message.bytes,
+            delivery: Some((message.id, ticket)),
+        }
     }
-
-    /// Returns true if the buffer is empty.
-    ///
-    /// Parameters: none.
-    /// Returns: emptiness flag.
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+    pub fn heartbeat(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            delivery: None,
+        }
     }
-
-    /// Returns total number of messages dropped due to overflow.
-    ///
-    /// Parameters: none.
-    /// Returns: drop count since creation.
-    pub fn dropped(&self) -> u64 {
-        self.dropped
+    pub(crate) fn retry(&self) {
+        if let Some((_, t)) = &self.delivery {
+            t.stats.counts.lock().unwrap().retries += 1;
+        }
+    }
+    pub(crate) fn written(mut self) {
+        if let Some((_, t)) = self.delivery.as_mut() {
+            t.sent = true;
+        }
+    }
+    pub(crate) fn delivery_id(&self) -> Option<&str> {
+        self.delivery.as_ref().map(|(id, _)| id.as_str())
     }
 }

@@ -1,30 +1,14 @@
-//! RBAC matrix integration tests for TrueID.
-//!
-//! These tests require a running TrueID instance.
-//! Run explicitly: cargo test -p trueid-integration-tests -- --ignored
-//!
-//! Tests that each role (Admin, Operator, Viewer) and anonymous access
-//! gets the correct HTTP status for protected endpoints.
-//!
-//! Requires a running TrueID instance with:
-//!   - Admin user: admin / $TRUEID_TEST_ADMIN_PASS
-//!   - Operator user: rbac_operator / Testpassword123 (created by test)
-//!   - Viewer user: rbac_viewer / Testpassword123 (created by test)
-//!
-//! Run: TRUEID_TEST_URL=http://127.0.0.1:3000 cargo test -p trueid-integration-tests --test rbac_matrix
+//! Role permissions, API keys and CSRF protection.
+//! Run `make test-integration` for a fresh local TLS server and database per case.
+
 mod support;
 
 use reqwest::StatusCode;
 use serde_json::{json, Value};
-use support::{base_url, lock_suite, stateless_client, TestClient};
+use support::{admin_pass, base_url, lock_suite, stateless_client, TestClient};
 
 const ADMIN_USER: &str = "admin";
 const RBAC_TEST_PASS: &str = "Testpassword123";
-
-fn admin_pass() -> String {
-    std::env::var("TRUEID_TEST_ADMIN_PASS")
-        .expect("TRUEID_TEST_ADMIN_PASS must be set for ignored integration tests")
-}
 
 /// Ensures test users exist (Operator, Viewer). Idempotent.
 async fn ensure_test_users(admin_client: &TestClient) {

@@ -49,7 +49,7 @@ pub(crate) async fn build_compliance_subset(
             .await?;
     let stale_24h: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mappings
-         WHERE is_active = 1 AND last_seen < datetime('now', '-24 hours')",
+         WHERE is_active = 1 AND last_seen_utc < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')",
     )
     .fetch_one(pool)
     .await?;
@@ -77,27 +77,27 @@ pub(crate) async fn generate_once(db_ref: &Db) -> anyhow::Result<i64> {
     let period_end = end.to_rfc3339();
 
     let events_total: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE timestamp >= ? AND timestamp < ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND timestamp_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)")
             .bind(start)
             .bind(end)
             .fetch_one(db_ref.pool())
             .await?;
     let new_mappings: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM mappings WHERE last_seen >= ? AND last_seen < ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM mappings WHERE last_seen_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND last_seen_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)")
             .bind(start)
             .bind(end)
             .fetch_one(db_ref.pool())
             .await?;
     let expired_mappings: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mappings
-         WHERE is_active = 0 AND last_seen >= ? AND last_seen < ?",
+         WHERE is_active = 0 AND last_seen_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND last_seen_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)",
     )
     .bind(start)
     .bind(end)
     .fetch_one(db_ref.pool())
     .await?;
     let conflicts_detected: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM conflicts WHERE detected_at >= ? AND detected_at < ?",
+        "SELECT COUNT(*) FROM conflicts WHERE detected_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND detected_at_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)",
     )
     .bind(start)
     .bind(end)
@@ -111,7 +111,7 @@ pub(crate) async fn generate_once(db_ref: &Db) -> anyhow::Result<i64> {
     .fetch_one(db_ref.pool())
     .await?;
     let alerts_fired: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM alert_history WHERE fired_at >= ? AND fired_at < ?",
+        "SELECT COUNT(*) FROM alert_history WHERE fired_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND fired_at_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?)",
     )
     .bind(start)
     .bind(end)

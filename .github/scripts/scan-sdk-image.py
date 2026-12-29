@@ -46,7 +46,6 @@ LINEAGE_FALLBACK = '{"checkpoint":"DIAGNOSTIC_UNAVAILABLE","config_matches":null
 
 
 SDK_TLS_ARGV = ('/app/integrations/sycope/.venv/bin/python', '-I', '-B', '-m', 'unittest', 'discover', '-v', '-s', '/app/integrations/sycope/tests', '-p', 'test_trueid_api_transport.py')
-SDK_TLS_METHOD_IDS = ('test_trueid_api_transport.TrueIdRealTransportTests.test_both_ca_environment_variables_work_through_requests_merging', 'test_trueid_api_transport.TrueIdRealTransportTests.test_caller_ca_bundle_and_trust_env_are_preserved_with_verified_tls', 'test_trueid_api_transport.TrueIdRealTransportTests.test_foreign_https_and_http_redirects_never_receive_requests_or_keys', 'test_trueid_api_transport.TrueIdRealTransportTests.test_same_origin_redirects_are_also_never_followed', 'test_trueid_api_transport.TrueIdRealTransportTests.test_shared_sycope_verified_login_and_methods_use_provided_ca', 'test_trueid_api_transport.TrueIdRealTransportTests.test_shared_sycope_wrong_ca_rejects_login_before_http', 'test_trueid_api_transport.TrueIdRealTransportTests.test_untrusted_ca_fails_before_http_without_insecure_fallback', 'test_trueid_api_transport.TrueIdRealTransportTests.test_wrong_ca_bundle_fails_before_http_without_insecure_fallback', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_both_sync_fetch_catches_exclude_exception_url_headers_and_data', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_every_3xx_is_rejected_before_status_check_or_json_for_both_methods', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_headers_json_formats_since_timeout_and_success_logs_are_preserved', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_http_error_contract_and_failure_logs_remain_safe', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_request_exception_and_invalid_json_are_not_logged_raw', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_skipped_ipv6_mapping_does_not_log_its_payload', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_sync_injection_failure_does_not_log_raw_exception_or_advance_state', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_sync_since_value_is_sent_unchanged_without_logging_it', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_sync_success_and_malformed_event_timestamp_do_not_log_identity_payload', 'test_trueid_api_transport.TrueIdResponseAndLogTests.test_validation_never_logs_or_raises_embedded_userinfo', 'test_trueid_api_transport.TrueIdUrlValidationTests.test_invalid_api_bases_are_rejected_before_credential_assignment_or_send', 'test_trueid_api_transport.TrueIdUrlValidationTests.test_invalid_hosts_are_rejected_before_credential_assignment_or_send', 'test_trueid_api_transport.TrueIdUrlValidationTests.test_loopback_https_idna_ipv6_and_default_ports_remain_valid', 'test_trueid_api_transport.TrueIdUrlValidationTests.test_mutated_fields_are_validated_before_both_methods_send', 'test_trueid_api_transport.TrueIdUrlValidationTests.test_valid_public_host_and_path_mutations_preserve_dispatch')
 
 
 class Failure(Exception):
@@ -706,6 +705,35 @@ def run_source_base_controls():
     return {'status': 'PASS', 'case_count': count, 'passed': count, 'failed': 0}
 
 
+# Pin the reviewed build exclusions independently of the untrusted build context.
+SDK_DOCKERIGNORE = b"""target/
+dist/
+.git/
+.env
+.env.*
+tls/
+certs/
+**/*.pem
+**/*.key
+**/acme.json
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.db-journal
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.queue.sqlite3*
+data/
+!data/oui.csv
+.devcontainer/
+backups/
+validation-reports/
+security-reports/
+.venv-security/
+.hypothesis/
+"""
+
+
 def source_context(checkout, context):
     need(checkout.resolve(strict=True) == checkout and checkout.is_dir() and context.resolve() == context,
          'SOURCE')
@@ -780,8 +808,7 @@ def source_context(checkout, context):
          'RUN cd integrations/sycope && uv sync --frozen --no-dev --compile-bytecode' in dockerfile and
          'COPY sycope/ /app/sycope/' in dockerfile and
          'COPY integrations/sycope/ /app/integrations/sycope/' in dockerfile, 'SOURCE')
-    need(read_file(context / '.dockerignore', 1048576, empty=True) ==
-         b'target/\n.git/\n.env\n*.db\ndata/\n!data/oui.csv\n.devcontainer/\nbackups/\n', 'SOURCE')
+    need(read_file(context / '.dockerignore', 1048576, empty=True) == SDK_DOCKERIGNORE, 'SOURCE')
     return head, result
 
 
@@ -804,13 +831,38 @@ def recheck_source(checkout, before):
     return result
 
 
-def image_info(reference):
-    rows = owner_json(cli(['docker', 'image', 'inspect', reference]))
+TRIVY_IMAGE = 'aquasec/trivy@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c'
+
+
+def inspect_image(reference, *, amd64=False):
+    platform = ['--platform', 'linux/amd64'] if amd64 else []
+    rows = owner_json(cli(['docker', 'image', 'inspect', *platform, reference]))
     need(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict, 'BUILD')
     row = rows[0]
-    need(type(row['Id']) is str and re.fullmatch('sha256:[0-9a-f]{64}', row['Id']) is not None and
-         row['Os'] == 'linux' and row['Architecture'] == 'amd64' and not row['Config'].get('Volumes'), 'BUILD')
+    need(type(row.get('Id')) is str and re.fullmatch('sha256:[0-9a-f]{64}', row['Id']) is not None and
+         type(row.get('Os')) is str and type(row.get('Architecture')) is str and
+         type(row.get('Config')) is dict and not row['Config'].get('Volumes'), 'BUILD')
     return row
+
+
+def image_info(reference):
+    row = inspect_image(reference)
+    need(row['Os'] == 'linux' and row['Architecture'] == 'amd64', 'BUILD')
+    return row
+
+
+def scanner_identity():
+    # Docker's containerd store on an ARM host can report only the index for a
+    # foreign-platform pull. Containers reference that index, not the child ID.
+    row = inspect_image(TRIVY_IMAGE)
+    if row['Os'] == 'linux' and row['Architecture'] == 'amd64':
+        return row['Id'], row['Id']
+    need(row['Os'] == row['Architecture'] == '' and type(row.get('Descriptor')) is dict and
+         row['Id'] == TRIVY_IMAGE.split('@')[1] == row['Descriptor'].get('digest'), 'BUILD')
+    child = inspect_image(TRIVY_IMAGE, amd64=True)
+    need(child['Os'] == 'linux' and child['Architecture'] == 'amd64' and
+         type(child.get('Descriptor')) is dict and child['Id'] == child['Descriptor'].get('digest'), 'BUILD')
+    return row['Id'], child['Id']
 
 
 ARCHIVE_CHECKPOINTS = ('UNOBSERVED', 'OPEN', 'HASH_BEFORE', 'PHYSICAL_TAR', 'MEMBERS',
@@ -2156,31 +2208,157 @@ def emit_validation_guard(guard):
         pass
 
 
-def sdk_runtime_result(code, stdout, stderr):
+# Reviewed test IDs. Never derive the expected inventory from the image being checked.
+SDK_API_METHOD_IDS = (
+    'test_trueid_api.TrueIdApiTests.test_expired_mapping_is_not_forwarded_to_lookup',
+    'test_trueid_api.TrueIdApiTests.test_get_active_mappings_accepts_plain_list_payload',
+    'test_trueid_api.TrueIdApiTests.test_get_active_mappings_unwraps_data_envelope',
+    'test_trueid_api.TrueIdApiTests.test_get_events_since_passes_since_and_unwraps_data_envelope',
+    'test_trueid_api.TrueIdApiTests.test_sets_x_api_key_header',
+    'test_trueid_api.TrueIdApiTests.test_snapshot_validation',
+)
+SDK_SYNC_METHOD_IDS = (
+    'test_trueid_sync.LookupReplacementTests.test_bad_reads_never_replace',
+    'test_trueid_sync.LookupReplacementTests.test_contract_required_and_empty_table_allowed',
+    'test_trueid_sync.LookupReplacementTests.test_partial_lookup_never_replaces_unseen_rows',
+    'test_trueid_sync.LookupReplacementTests.test_strong_conditional_write_and_collision',
+    'test_trueid_sync.TrueIdSyncTests.test_event_page_replay_and_gap',
+    'test_trueid_sync.TrueIdSyncTests.test_merge_lookup_data_preserves_existing_rows_and_uses_selected_user',
+    'test_trueid_sync.TrueIdSyncTests.test_merge_lookup_data_skips_ipv6_rows',
+    'test_trueid_sync.TrueIdSyncTests.test_only_acknowledged_unmodified_rows_are_removed',
+    'test_trueid_sync.TrueIdSyncTests.test_prepare_runtime_config_disables_pattern_b_when_index_api_fails',
+    'test_trueid_sync.TrueIdSyncTests.test_prepare_runtime_config_disables_pattern_b_when_index_missing',
+    'test_trueid_sync.TrueIdSyncTests.test_prepare_runtime_config_keeps_pattern_b_when_index_exists',
+    'test_trueid_sync.TrueIdSyncTests.test_prepare_runtime_config_leaves_lookup_only_mode_unchanged',
+    'test_trueid_sync.TrueIdSyncTests.test_run_result_distinguishes_empty_from_failure',
+    'test_trueid_sync.TrueIdSyncTests.test_select_lookup_user_falls_back_to_machine_account_when_needed',
+    'test_trueid_sync.TrueIdSyncTests.test_select_lookup_user_handles_blank_current_user',
+    'test_trueid_sync.TrueIdSyncTests.test_select_lookup_user_handles_missing_current_users_key',
+    'test_trueid_sync.TrueIdSyncTests.test_select_lookup_user_handles_none_current_users',
+    'test_trueid_sync.TrueIdSyncTests.test_select_lookup_user_keeps_upn_suffix_when_it_is_best_identity',
+    'test_trueid_sync.TrueIdSyncTests.test_select_lookup_user_prefers_interactive_identity',
+    'test_trueid_sync.TrueIdSyncTests.test_select_lookup_user_uses_fallback_user_when_current_users_missing',
+    'test_trueid_sync.TrueIdSyncTests.test_sync_lookup_updates_lookup_with_selected_user',
+)
+SDK_SECURITY_METHOD_IDS = (
+    'test_sycope_security.SycopeLogSecurityTests.test_config_accessor_redacts_existing_and_default_credentials',
+    'test_sycope_security.SycopeLogSecurityTests.test_config_loader_redacts_credential_aliases_case_insensitively',
+    'test_sycope_security.SycopeLogSecurityTests.test_config_url_userinfo_is_not_logged_during_normalization_or_access',
+    'test_sycope_security.SycopeLogSecurityTests.test_invalid_login_json_does_not_log_raw_body',
+    'test_sycope_security.SycopeLogSecurityTests.test_operational_errors_do_not_log_or_rethrow_server_body_secrets',
+    'test_sycope_security.SycopeLogSecurityTests.test_operational_successes_do_not_log_payloads_rows_or_response_bodies',
+    'test_sycope_security.SycopeLogSecurityTests.test_rejected_login_does_not_expose_server_supplied_secret',
+    'test_sycope_security.SycopeLogSecurityTests.test_requests_do_not_log_payload_response_headers_or_body',
+    'test_sycope_security.SycopeLogSecurityTests.test_successful_login_does_not_log_auth_body_headers_or_cookies',
+    'test_sycope_security.SycopeLogSecurityTests.test_trueid_mapping_reads_do_not_log_identity_row_contents',
+    'test_sycope_security.SycopeTransportSecurityTests.test_all_request_methods_preserve_ca_and_have_bounded_timeouts',
+    'test_sycope_security.SycopeTransportSecurityTests.test_default_session_keeps_certificate_verification_enabled',
+    'test_sycope_security.SycopeTransportSecurityTests.test_login_preserves_custom_session_ca_and_has_bounded_timeouts',
+    'test_sycope_security.SycopeTransportSecurityTests.test_login_redirect_is_rejected_without_following_it',
+    'test_sycope_security.SycopeTransportSecurityTests.test_non_https_hosts_are_rejected_before_credentials_are_sent',
+    'test_sycope_security.SycopeTransportSecurityTests.test_non_https_request_is_rejected_before_any_send',
+    'test_sycope_security.SycopeTransportSecurityTests.test_request_redirects_are_rejected_for_all_methods',
+    'test_sycope_security.SycopeTransportSecurityTests.test_requests_ca_bundle_is_honored_for_login_and_all_methods',
+)
+SDK_TLS_METHOD_IDS = (
+    'test_trueid_api_transport.TrueIdRealTransportTests.test_both_ca_environment_variables_work_through_requests_merging',
+    'test_trueid_api_transport.TrueIdRealTransportTests.test_caller_ca_bundle_and_trust_env_are_preserved_with_verified_tls',
+    'test_trueid_api_transport.TrueIdRealTransportTests.test_foreign_https_and_http_redirects_never_receive_requests_or_keys',
+    'test_trueid_api_transport.TrueIdRealTransportTests.test_same_origin_redirects_are_also_never_followed',
+    'test_trueid_api_transport.TrueIdRealTransportTests.test_shared_sycope_verified_login_and_methods_use_provided_ca',
+    'test_trueid_api_transport.TrueIdRealTransportTests.test_shared_sycope_wrong_ca_rejects_login_before_http',
+    'test_trueid_api_transport.TrueIdRealTransportTests.test_untrusted_ca_fails_before_http_without_insecure_fallback',
+    'test_trueid_api_transport.TrueIdRealTransportTests.test_wrong_ca_bundle_fails_before_http_without_insecure_fallback',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_both_sync_fetch_catches_exclude_exception_url_headers_and_data',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_every_3xx_is_rejected_before_status_check_or_json_for_both_methods',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_headers_json_formats_since_timeout_and_success_logs_are_preserved',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_http_error_contract_and_failure_logs_remain_safe',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_request_exception_and_invalid_json_are_not_logged_raw',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_skipped_ipv6_mapping_does_not_log_its_payload',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_sync_cursor_sent_unchanged_without_logging_anchor',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_sync_injection_failure_does_not_log_raw_exception_or_advance_state',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_sync_success_and_malformed_event_timestamp_do_not_log_identity_payload',
+    'test_trueid_api_transport.TrueIdResponseAndLogTests.test_validation_never_logs_or_raises_embedded_userinfo',
+    'test_trueid_api_transport.TrueIdUrlValidationTests.test_invalid_api_bases_are_rejected_before_credential_assignment_or_send',
+    'test_trueid_api_transport.TrueIdUrlValidationTests.test_invalid_hosts_are_rejected_before_credential_assignment_or_send',
+    'test_trueid_api_transport.TrueIdUrlValidationTests.test_loopback_https_idna_ipv6_and_default_ports_remain_valid',
+    'test_trueid_api_transport.TrueIdUrlValidationTests.test_mutated_fields_are_validated_before_both_methods_send',
+    'test_trueid_api_transport.TrueIdUrlValidationTests.test_valid_public_host_and_path_mutations_preserve_dispatch',
+)
+SDK_RUNTIME_SUITES = (SDK_API_METHOD_IDS, SDK_SYNC_METHOD_IDS, SDK_SECURITY_METHOD_IDS)
+
+
+def sdk_success_line(identifier):
+    return (identifier.rsplit('.', 1)[1] + ' (' + identifier + ') ... ok').encode('ascii')
+
+
+def sdk_unittest_result(code, stdout, stderr, suites):
+    """Require one complete verbose unittest report for each command in order."""
     need(type(code) is int and code == 0 and type(stdout) is bytes and len(stdout) <= 1048576 and
          type(stderr) is bytes and len(stderr) <= 2097152, 'SCANNER')
-    need(stdout.splitlines().count(b'SDK_IMPORTS_OK') == 1, 'SCANNER')
-    counts = [int(value) for value in re.findall(rb'^Ran ([0-9]{1,3}) tests? in [0-9]+(?:\.[0-9]+)?s$', stderr, re.M)]
-    need(counts == [4, 14, 18] and len(re.findall(rb'^OK$', stderr, re.M)) == 3 and
-         re.search(rb'^(?:FAILED|FAIL:|ERROR:|UNEXPECTED SUCCESS:)', stderr, re.M) is None and
-         re.search(rb'\.\.\. (?:skipped|expected failure|unexpected success)', stderr) is None, 'SCANNER')
-    return {'suites':3,'methods':sum(counts)}
+    lines = stderr.splitlines()
+    offset = 0
+    for suite in suites:
+        count = len(suite)
+        end = offset + count
+        expected = {sdk_success_line(identifier) for identifier in suite}
+        # Only a successful line for each distinct method is admissible. In particular
+        # logs, skipped tests, subtest errors and repeated methods cannot stand in for it.
+        summary = rb'Ran ' + str(count).encode('ascii') + rb' tests in [0-9]+(?:\.[0-9]+)?s'
+        need(len(lines) >= end + 5 and len(expected) == count and
+             set(lines[offset:end]) == expected and lines[end:end + 2] == [b'', b'-' * 70] and
+             re.fullmatch(summary, lines[end + 2]) and lines[end + 3:end + 5] == [b'', b'OK'], 'SCANNER')
+        offset = end + 5
+    need(offset == len(lines), 'SCANNER')
+    return {'suites': len(suites), 'methods': sum(map(len, suites))}
+
+
+def sdk_runtime_result(code, stdout, stderr):
+    proof = sdk_unittest_result(code, stdout, stderr, SDK_RUNTIME_SUITES)
+    need(stdout.splitlines() == [b'SDK_IMPORTS_OK'], 'SCANNER')
+    return proof
+
+
+def sdk_tls_result(code, stdout, stderr):
+    return sdk_unittest_result(code, stdout, stderr, (SDK_TLS_METHOD_IDS,))
+
+
+def sdk_report_controls(validate, suites, stdout):
+    def report(suite):
+        footer = [b'', b'-' * 70, f'Ran {len(suite)} tests in 0.123s'.encode('ascii'), b'', b'OK']
+        return b'\n'.join([*map(sdk_success_line, suite), *footer]) + b'\n'
+
+    complete = b''.join(map(report, suites))
+    cases = [(0, complete, False), (1, complete, True),
+             (0, complete.replace(b'OK\n', b'OK (skipped=1)\n', 1), True),
+             (0, complete.replace(b'OK\n', b'FAILED (failures=1)\n', 1), True),
+             (0, complete + b'ERROR:root:unexpected\n', True)]
+    for suite in suites:
+        first, second = map(sdk_success_line, suite[:2])
+        cases.extend([
+            (0, complete.replace(report(suite), b'', 1), True),
+            (0, complete.replace(first, second, 1), True),
+            (0, complete.replace(first, first.replace(b'test_', b'unknown_'), 1), True),
+            (0, complete.replace(first, first[:-2] + b'skipped', 1), True),
+            (0, complete.replace(first, first[:-2] + b'ERROR', 1), True),
+            (0, complete.replace(f'Ran {len(suite)} '.encode('ascii'), b'Ran 0 ', 1), True),
+        ])
+    for code, stderr, rejected in cases:
+        try:
+            result = validate(code, stdout, stderr)
+        except Failure as error:
+            need(rejected and type(error) is Failure and error.code == 'SCANNER', 'INTERNAL')
+        else:
+            need(not rejected and result == {'suites': len(suites), 'methods': sum(map(len, suites))}, 'INTERNAL')
+    return {'status': 'PASS', 'case_count': len(cases), 'passed': len(cases), 'failed': 0}
 
 
 def run_sdk_runtime_controls():
-    complete = b'Ran 4 tests in 0.001s\n\nOK\nRan 14 tests in 0.002s\n\nOK\nRan 18 tests in 0.003s\n\nOK\n'
-    cases = ((0,complete,False),(0,complete.split(b'Ran 18')[0],True),
-             (0,complete.replace(b'OK\n',b'OK (skipped=1)\n',1),True),
-             (1,complete.replace(b'OK\n',b'FAILED (failures=1)\n',1),True))
-    count = 0
-    for code, stderr, rejected in cases:
-        try: result = sdk_runtime_result(code,b'SDK_IMPORTS_OK\n',stderr)
-        except Failure as error:
-            need(rejected and type(error) is Failure and error.code == 'SCANNER','INTERNAL')
-        else:
-            need(not rejected and result == {'suites':3,'methods':36},'INTERNAL')
-        count += 1
-    return {'status':'PASS','case_count':count,'passed':count,'failed':0}
+    return sdk_report_controls(sdk_runtime_result, SDK_RUNTIME_SUITES, b'SDK_IMPORTS_OK\n')
+
+
+def run_sdk_tls_controls():
+    return sdk_report_controls(sdk_tls_result, (SDK_TLS_METHOD_IDS,), b'')
 
 
 def run_sdk_image_runtime(image):
@@ -2377,39 +2555,6 @@ def sdk_tls_prepare_bundle(fixture):
     finally:
         # Restore the unchanged absolute terminal boundary, including cleanup reserve.
         signal.setitimer(signal.ITIMER_REAL,max(0.001,END - time.monotonic()))
-
-
-def sdk_tls_result(code, stdout, stderr):
-    need(type(code) is int and code == 0 and type(stdout) is bytes and len(stdout) <= 1048576 and
-         type(stderr) is bytes and len(stderr) <= 2097152, 'SCANNER')
-    counts = [int(value) for value in re.findall(rb'^Ran ([0-9]{1,3}) tests? in [0-9]+(?:\.[0-9]+)?s$',stderr,re.M)]
-    identifiers = re.findall(rb'\((test_trueid_api_transport\.[A-Za-z_][A-Za-z_0-9]*\.[A-Za-z_][A-Za-z_0-9]*)\)',stderr)
-    expected = {value.encode('ascii') for value in SDK_TLS_METHOD_IDS}
-    need(counts == [23] and len(identifiers) == len(set(identifiers)) == 23 and set(identifiers) == expected and
-         len(re.findall(rb'^OK$',stderr,re.M)) == 1 and
-         re.search(rb'^(?:FAILED|FAIL:|ERROR:|UNEXPECTED SUCCESS:)',stderr,re.M) is None and
-         re.search(rb'\.\.\. (?:skipped|expected failure|unexpected success)',stderr) is None, 'SCANNER')
-    return {'suites':1,'methods':23}
-
-
-def run_sdk_tls_controls():
-    complete = b''.join(value.split('.')[-1].encode('ascii') + b' (' + value.encode('ascii') + b') ... ok\n'
-                        for value in SDK_TLS_METHOD_IDS) + b'\nRan 23 tests in 0.123s\n\nOK\n'
-    first = SDK_TLS_METHOD_IDS[0].encode('ascii')
-    cases = ((0,complete,False),
-             (0,complete.replace(first,b'test_trueid_api_transport.Unknown.missing',1),True),
-             (0,complete.replace(b'Ran 23',b'Ran 22'),True),
-             (0,complete.replace(b'OK\n',b'OK (skipped=1)\n'),True),
-             (1,complete,True))
-    count = 0
-    for code, stderr, rejected in cases:
-        try: result = sdk_tls_result(code,b'',stderr)
-        except Failure as error:
-            need(rejected and type(error) is Failure and error.code == 'SCANNER','INTERNAL')
-        else:
-            need(not rejected and result == {'suites':1,'methods':23},'INTERNAL')
-        count += 1
-    return {'status':'PASS','case_count':count,'passed':count,'failed':0}
 
 
 def run_sdk_image_tls(image, root):
@@ -2615,8 +2760,8 @@ def main():
         run_sdk_image_runtime(image['Id'])
         run_sdk_image_tls(image['Id'],root)
         PHASE = 'SCANNER'
-        cli(['docker', 'pull', '--platform', 'linux/amd64', 'aquasec/trivy@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c'], 120)
-        tool = image_info('aquasec/trivy@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c')['Id']
+        cli(['docker', 'pull', '--platform', 'linux/amd64', TRIVY_IMAGE], 120)
+        tool, tool_platform = scanner_identity()
         mounts = [(root / 'input', '/input', True), (root / 'control', '/control', True),
                   (root / 'cache', '/cache', False)]
         need(not list((root / 'cache').iterdir()), 'DB')
@@ -2656,7 +2801,8 @@ def main():
         copied = {name: {'sha256': digest(read_file(context / name, 16 * 1048576, empty=True)),
                          'bytes': (context / name).stat().st_size} for name in sorted(before)}
         need(canonical(copied) == canonical(before), 'SOURCE')
-        need(image_info(image['Id'])['Id'] == image['Id'] and image_info(tool)['Id'] == tool, 'BUILD')
+        need(image_info(image['Id'])['Id'] == image['Id'] and
+             scanner_identity() == (tool, tool_platform), 'BUILD')
         need(file_identity(archive) == archive_row['auth']['source_fd']['path_after'] and
              hash_file(archive, MAX_ARCHIVE) == archive_row['sha256'], 'ARCHIVE')
         evidence['archive']['unchanged'] = True

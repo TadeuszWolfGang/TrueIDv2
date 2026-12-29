@@ -15,6 +15,7 @@ use trueid_common::notification::ChannelConfig;
 /// Normalized alert payload used by notification integrations.
 #[derive(Debug, Clone)]
 pub struct AlertPayload {
+    pub delivery_id: Option<String>,
     pub rule_name: String,
     pub rule_type: String,
     pub severity: String,
@@ -37,14 +38,12 @@ pub struct ScheduledReportPayload {
 /// Delivery result for one notification channel.
 #[derive(Debug, Clone)]
 pub struct DeliveryResult {
-    pub channel_name: String,
     pub outcome: std::result::Result<(), String>,
 }
 
 #[derive(Debug, Clone)]
 struct NotificationChannel {
     id: i64,
-    name: String,
     channel_type: String,
     config: ChannelConfig,
 }
@@ -53,16 +52,11 @@ struct NotificationChannel {
 #[derive(Clone)]
 pub struct NotificationDispatcher {
     db: Arc<Db>,
-    http_client: reqwest::Client,
 }
 
 impl NotificationDispatcher {
-    /// Creates a dispatcher bound to shared DB and HTTP client.
-    ///
-    /// Parameters: `db` - shared DB handle, `http_client` - shared HTTP client.
-    /// Returns: initialized dispatcher.
-    pub fn new(db: Arc<Db>, http_client: reqwest::Client) -> Self {
-        Self { db, http_client }
+    pub fn new(db: Arc<Db>) -> Self {
+        Self { db }
     }
 
     /// Builds an outbound webhook client guarded against SSRF.
@@ -87,39 +81,38 @@ impl NotificationDispatcher {
         builder.build().context("webhook client build failed")
     }
 
-    /// Sends alert to all channels linked to the given rule.
-    ///
-    /// Parameters: `rule_id` - alert rule id, `alert` - alert payload, `alert_history_id` - optional history reference.
-    /// Returns: per-channel delivery results.
-    pub async fn dispatch_alert(
+    /// Recheck the rule, link and encrypted configuration before retry.
+    /// A disabled or retargeted destination must not receive an old alert.
+    pub async fn send_queued(
         &self,
         rule_id: i64,
+        channel_id: i64,
+        expected: &str,
         alert: &AlertPayload,
-        alert_history_id: Option<i64>,
-    ) -> Vec<DeliveryResult> {
-        let channels = match self.load_channels_for_rule(rule_id).await {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
-        let mut results = Vec::with_capacity(channels.len());
-        for channel in channels {
-            let outcome = self.dispatch_channel(&channel, alert).await;
-            let status = if outcome.is_ok() { "sent" } else { "failed" };
-            let error_message = outcome.as_ref().err().map(|e| e.to_string());
-            let _ = self
-                .record_delivery(
-                    channel.id,
-                    alert_history_id,
-                    status,
-                    error_message.as_deref(),
-                )
-                .await;
-            results.push(DeliveryResult {
-                channel_name: channel.name.clone(),
-                outcome: outcome.map_err(|e| e.to_string()),
-            });
+    ) -> Result<bool> {
+        let row = sqlx::query(
+            "SELECT nc.channel_type,nc.config_enc
+            FROM notification_channels nc JOIN alert_rule_channels a ON a.channel_id=nc.id
+            JOIN alert_rules r ON a.rule_id=r.id
+            WHERE r.id=? AND nc.id=? AND nc.enabled=1 AND r.enabled=1",
+        )
+        .bind(rule_id)
+        .bind(channel_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(row) = row else { return Ok(false) };
+        let raw: String = row.try_get("config_enc")?;
+        if trueid_common::db_auth::sha256_hex(&raw) != expected {
+            return Ok(false);
         }
-        results
+        let channel_type: String = row.try_get("channel_type")?;
+        let channel = NotificationChannel {
+            id: channel_id,
+            config: self.db.decode_channel(&channel_type, &raw)?,
+            channel_type,
+        };
+        self.dispatch_channel(&channel, alert).await?;
+        Ok(true)
     }
 
     /// Sends a test notification for a single channel.
@@ -132,6 +125,7 @@ impl NotificationDispatcher {
             .await?
             .ok_or_else(|| anyhow!("Notification channel not found"))?;
         let payload = AlertPayload {
+            delivery_id: None,
             rule_name: "TrueID Test".to_string(),
             rule_type: "test".to_string(),
             severity: "info".to_string(),
@@ -158,61 +152,30 @@ impl NotificationDispatcher {
                 Ok(Some(channel)) => channel,
                 Ok(None) => {
                     results.push(DeliveryResult {
-                        channel_name: format!("channel-{channel_id}"),
                         outcome: Err("channel not found".to_string()),
                     });
                     continue;
                 }
-                Err(e) => {
+                Err(_) => {
+                    tracing::warn!(channel_id, "Report channel configuration unavailable");
                     results.push(DeliveryResult {
-                        channel_name: format!("channel-{channel_id}"),
-                        outcome: Err(e.to_string()),
+                        outcome: Err("Channel configuration unavailable".into()),
                     });
                     continue;
                 }
             };
             let outcome = self.dispatch_report_channel(&channel, report).await;
             let status = if outcome.is_ok() { "sent" } else { "failed" };
-            let error_message = outcome.as_ref().err().map(|e| e.to_string());
+            // Transport and parser errors can contain secret webhook URLs.
+            let error_message = outcome.as_ref().err().map(|_| "Report delivery failed");
             let _ = self
-                .record_delivery(channel.id, None, status, error_message.as_deref())
+                .record_delivery(channel.id, None, status, error_message)
                 .await;
             results.push(DeliveryResult {
-                channel_name: channel.name,
-                outcome: outcome.map_err(|e| e.to_string()),
+                outcome: outcome.map_err(|_| "Report delivery failed".to_owned()),
             });
         }
         results
-    }
-
-    /// Loads all enabled channels linked to a rule.
-    ///
-    /// Parameters: `rule_id` - alert rule id.
-    /// Returns: decrypted channel definitions.
-    async fn load_channels_for_rule(&self, rule_id: i64) -> Result<Vec<NotificationChannel>> {
-        let rows = sqlx::query(
-            "SELECT nc.id, nc.name, nc.channel_type, nc.config_enc
-             FROM alert_rule_channels arc
-             JOIN notification_channels nc ON nc.id = arc.channel_id
-             WHERE arc.rule_id = ? AND nc.enabled = 1
-             ORDER BY nc.id ASC",
-        )
-        .bind(rule_id)
-        .fetch_all(self.db.pool())
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let cfg_enc: String = row.try_get("config_enc").unwrap_or_default();
-            let raw = self.db.decrypt_config_value(&cfg_enc)?;
-            let cfg: ChannelConfig = serde_json::from_str(&raw)?;
-            out.push(NotificationChannel {
-                id: row.try_get("id").unwrap_or_default(),
-                name: row.try_get("name").unwrap_or_default(),
-                channel_type: row.try_get("channel_type").unwrap_or_default(),
-                config: cfg,
-            });
-        }
-        Ok(out)
     }
 
     /// Loads one channel by id (enabled or disabled).
@@ -221,7 +184,7 @@ impl NotificationDispatcher {
     /// Returns: optional decrypted channel.
     async fn load_channel_by_id(&self, channel_id: i64) -> Result<Option<NotificationChannel>> {
         let row = sqlx::query(
-            "SELECT id, name, channel_type, config_enc
+            "SELECT id, channel_type, config_enc
              FROM notification_channels
              WHERE id = ?",
         )
@@ -231,14 +194,12 @@ impl NotificationDispatcher {
         let Some(row) = row else {
             return Ok(None);
         };
-        let cfg_enc: String = row.try_get("config_enc").unwrap_or_default();
-        let raw = self.db.decrypt_config_value(&cfg_enc)?;
-        let cfg: ChannelConfig = serde_json::from_str(&raw)?;
+        let cfg_enc: String = row.try_get("config_enc")?;
+        let channel_type: String = row.try_get("channel_type")?;
         Ok(Some(NotificationChannel {
-            id: row.try_get("id").unwrap_or_default(),
-            name: row.try_get("name").unwrap_or_default(),
-            channel_type: row.try_get("channel_type").unwrap_or_default(),
-            config: cfg,
+            id: row.try_get("id")?,
+            config: self.db.decode_channel(&channel_type, &cfg_enc)?,
+            channel_type,
         }))
     }
 
@@ -340,6 +301,9 @@ impl NotificationDispatcher {
                 alert.rule_name
             ))
             .header(ContentType::TEXT_HTML);
+        if let Some(id) = &alert.delivery_id {
+            builder = builder.message_id(Some(format!("<{id}@trueid.local>")));
+        }
         for recipient in to_addresses {
             builder = builder.to(recipient.parse().context("invalid recipient")?);
         }
@@ -403,7 +367,11 @@ impl NotificationDispatcher {
             }]
         });
         let client = self.guarded_webhook_client(webhook_url).await?;
-        let resp = client.post(webhook_url).json(&payload).send().await?;
+        let mut req = client.post(webhook_url).json(&payload);
+        if let Some(id) = &alert.delivery_id {
+            req = req.header("Idempotency-Key", id);
+        }
+        let resp = req.send().await?;
         if !resp.status().is_success() {
             return Err(anyhow!("Slack webhook returned HTTP {}", resp.status()));
         }
@@ -444,7 +412,11 @@ impl NotificationDispatcher {
             }]
         });
         let client = self.guarded_webhook_client(webhook_url).await?;
-        let resp = client.post(webhook_url).json(&payload).send().await?;
+        let mut req = client.post(webhook_url).json(&payload);
+        if let Some(id) = &alert.delivery_id {
+            req = req.header("Idempotency-Key", id);
+        }
+        let resp = req.send().await?;
         if !resp.status().is_success() {
             return Err(anyhow!("Teams webhook returned HTTP {}", resp.status()));
         }
@@ -476,6 +448,7 @@ impl NotificationDispatcher {
         };
         let payload = json!({
             "type": "alert",
+            "delivery_id": alert.delivery_id,
             "rule_name": alert.rule_name,
             "rule_type": alert.rule_type,
             "severity": alert.severity,
@@ -490,11 +463,14 @@ impl NotificationDispatcher {
             for (k, v) in map {
                 // Host override could redirect routing to an attacker-chosen
                 // virtual host on a CDN — never forward it.
-                if k.eq_ignore_ascii_case("host") {
+                if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("idempotency-key") {
                     continue;
                 }
                 req = req.header(k, v);
             }
+        }
+        if let Some(id) = &alert.delivery_id {
+            req = req.header("Idempotency-Key", id);
         }
         let resp = req.send().await?;
         if !resp.status().is_success() {

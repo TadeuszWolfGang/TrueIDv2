@@ -713,7 +713,7 @@ def _n_native(context, case, owners, sessions, state):
     database = case / 'fixture.db'
     _n_new(database, b'')
     password = 'Aa1!' + secrets.token_urlsafe(24)
-    environment.update({'TRUEID_DEV_MODE': 'false', 'HTTP_BIND': '127.0.0.1:%d' % port,
+    environment.update({'TRUEID_DEV_MODE': 'false', 'TRUEID_EMPTY_WEB_FIXTURE': '1', 'HTTP_BIND': '127.0.0.1:%d' % port,
         'TRUSTED_PROXIES': '', 'JWT_SECRET': secrets.token_urlsafe(32),
         'ENGINE_SERVICE_TOKEN': secrets.token_urlsafe(32), 'CONFIG_ENCRYPTION_KEY': secrets.token_hex(32),
         'DATABASE_URL': 'sqlite://' + str(database) + '?mode=rwc', 'TRUEID_ADMIN_USER': 'admin',

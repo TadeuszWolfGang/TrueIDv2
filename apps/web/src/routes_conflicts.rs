@@ -243,16 +243,16 @@ pub async fn list_conflicts(
         conditions.push("resolved_at IS NULL".to_string());
     }
     if let Some(from) = from_dt {
-        conditions.push("detected_at >= ?".to_string());
+        conditions.push("detected_at_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', ?)".to_string());
         binds.push(BindParam::DateTime(from));
     }
     if let Some(to) = to_dt {
-        conditions.push("detected_at <= ?".to_string());
+        conditions.push("detected_at_utc <= strftime('%Y-%m-%dT%H:%M:%fZ', ?)".to_string());
         binds.push(BindParam::DateTime(to));
     }
     if let Some(cursor) = &cursor {
         conditions.push(
-            "(julianday(detected_at) < julianday(?) OR (julianday(detected_at) = julianday(?) AND id < ?))"
+            "(detected_at_utc < strftime('%Y-%m-%dT%H:%M:%fZ', ?) OR (detected_at_utc = strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND id < ?))"
                 .to_string(),
         );
         binds.push(BindParam::DateTime(cursor.detected_at));
@@ -297,7 +297,7 @@ pub async fn list_conflicts(
                 detected_at, resolved_at, resolved_by
          FROM conflicts
          {where_clause}
-         ORDER BY julianday(detected_at) DESC, id DESC
+         ORDER BY detected_at_utc DESC, id DESC
          {pagination_clause}"
     );
     let rows = apply_binds(

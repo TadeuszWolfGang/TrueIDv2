@@ -545,24 +545,6 @@ async fn push_fortigate(
     Ok(pushed)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_panos_payload_escapes_xml_attributes() {
-        let payload = panos_payload(&[PushEntry {
-            ip: "10.0.0.5\"/><foo".into(),
-            user: "bad\"/><entry name=\"inject".into(),
-            timeout_secs: 90,
-        }]);
-
-        assert!(payload.contains("name=\"bad&quot;/&gt;&lt;entry name=&quot;inject\""));
-        assert!(payload.contains("ip=\"10.0.0.5&quot;/&gt;&lt;foo\""));
-        assert!(!payload.contains("<entry name=\"inject\""));
-    }
-}
-
 /// Tests target authentication/connectivity without pushing mappings.
 ///
 /// Parameters: `target` - decrypted target config.
@@ -1318,4 +1300,22 @@ pub(crate) async fn firewall_stats(
         total_pushes_24h,
         failed_pushes_24h,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_panos_payload_escapes_xml_attributes() {
+        let payload = panos_payload(&[PushEntry {
+            ip: "10.0.0.5\"/><foo".into(),
+            user: "bad\"/><entry name=\"inject".into(),
+            timeout_secs: 90,
+        }]);
+
+        assert!(payload.contains("name=\"bad&quot;/&gt;&lt;entry name=&quot;inject\""));
+        assert!(payload.contains("ip=\"10.0.0.5&quot;/&gt;&lt;foo\""));
+        assert!(!payload.contains("<entry name=\"inject\""));
+    }
 }

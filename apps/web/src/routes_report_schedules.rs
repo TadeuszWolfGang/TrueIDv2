@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
-use trueid_common::db::ReportScheduleRecord;
+use trueid_common::db::{ReportScheduleInput, ReportScheduleRecord};
 
 use crate::error::{self, ApiError};
 use crate::helpers;
@@ -181,12 +181,14 @@ pub(crate) async fn create_schedule(
 
     let id = db
         .create_report_schedule(
-            name,
-            &body.report_type,
-            body.schedule_cron.trim(),
-            body.enabled.unwrap_or(true),
-            &channel_ids_json,
-            &include_sections_json,
+            ReportScheduleInput {
+                name,
+                report_type: &body.report_type,
+                schedule_cron: body.schedule_cron.trim(),
+                enabled: body.enabled.unwrap_or(true),
+                channel_ids_json: &channel_ids_json,
+                include_sections_json: &include_sections_json,
+            },
             auth.user_id,
         )
         .await
@@ -274,12 +276,16 @@ pub(crate) async fn update_schedule(
     let updated = db
         .update_report_schedule(
             id,
-            name,
-            &body.report_type,
-            body.schedule_cron.trim(),
-            body.enabled.unwrap_or(true),
-            &serde_json::to_string(&channel_ids).unwrap_or_else(|_| "[]".to_string()),
-            &serde_json::to_string(&include_sections).unwrap_or_else(|_| "[]".to_string()),
+            ReportScheduleInput {
+                name,
+                report_type: &body.report_type,
+                schedule_cron: body.schedule_cron.trim(),
+                enabled: body.enabled.unwrap_or(true),
+                channel_ids_json: &serde_json::to_string(&channel_ids)
+                    .unwrap_or_else(|_| "[]".to_string()),
+                include_sections_json: &serde_json::to_string(&include_sections)
+                    .unwrap_or_else(|_| "[]".to_string()),
+            },
         )
         .await
         .map_err(|e| {

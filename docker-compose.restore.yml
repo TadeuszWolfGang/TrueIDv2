@@ -1,0 +1,6 @@
+# Append last to COMPOSE_FILE after make docker-restore. External means
+# Compose must find the prepared volume and cannot create an empty replacement.
+volumes:
+  trueid-data: !override
+    external: true
+    name: "${TRUEID_RESTORE_VOLUME:?Set TRUEID_RESTORE_VOLUME to the verified recovery volume}"

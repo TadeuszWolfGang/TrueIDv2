@@ -536,7 +536,9 @@ function setIntegrationStatusClass(element, state) {
               '<td>' + siemFormatBadge(t.format) + '</td>' +
               '<td>' + siemTransportBadge(t.transport) + '</td>' +
               '<td>' + escapeHtml((t.host || '-') + ':' + (t.port || '-')) + '</td>' +
-              '<td>' + flags + '</td>' +
+              '<td>' + flags + '<br>Socket writes ' + Number(t.events_forwarded || 0) +
+              ' · Pending ' + Number(t.events_pending || 0) + '/' + Number(t.queue_limit || 0) +
+              ' · Rejected ' + Number(t.events_rejected || 0) + ' · Failed attempts ' + Number(t.failed_attempts || 0) + '</td>' +
               '<td><button class="btn btn-sm role-admin" data-integration-action="edit-siem" data-integration-id="' + escapeHtml(t.id) + '">Edit</button> ' +
               '<button class="btn btn-sm role-admin" data-integration-action="delete-siem" data-integration-id="' + escapeHtml(t.id) + '">Delete</button></td>' +
               '</tr>';
@@ -731,7 +733,7 @@ function setIntegrationStatusClass(element, state) {
             setIntegrationStatusClass(passStatus, 'error');
           }
 
-          renderSyncStatus(cfg.last_sync);
+          renderSyncStatus();
         } catch (err) {
           console.error('Failed to load Sycope config:', err);
           document.getElementById('sync-status').innerHTML =
@@ -782,11 +784,12 @@ function setIntegrationStatusClass(element, state) {
       async function testSycopeConnection() {
         var btn = document.getElementById('test-btn');
         btn.disabled = true;
-        btn.textContent = 'Testing...';
+        btn.textContent = 'Checking...';
         document.getElementById('test-result').hidden = true;
 
         try {
           var res = await fetch('/api/v1/admin/config/sycope', { credentials: 'include' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
           var cfg = await res.json();
 
           if (!cfg.sycope_host) { showTestResult(false, 'Sycope Host is not set.'); return; }
@@ -794,14 +797,12 @@ function setIntegrationStatusClass(element, state) {
           if (!cfg.sycope_pass_set) { showTestResult(false, 'Password is not set. Enter and save it above.'); return; }
 
           showTestResult(true,
-            'Configuration complete. Host: ' + cfg.sycope_host +
-            ', User: ' + cfg.sycope_login +
-            '. Actual sync performed by trueid_sync.py connector.');
+            'Saved panel fields are present. Connectivity and credentials remain unverified.');
         } catch (err) {
           showTestResult(false, 'Test failed: ' + err.message);
         } finally {
           btn.disabled = false;
-          btn.textContent = 'Test Connection';
+          btn.textContent = 'Check saved fields';
         }
       }
 
@@ -813,30 +814,9 @@ function setIntegrationStatusClass(element, state) {
         el.textContent = (ok ? 'OK: ' : 'Error: ') + message;
       }
 
-      function renderSyncStatus(sync) {
-        var el = document.getElementById('sync-status');
-        if (!sync || !sync.status) {
-          el.innerHTML = '<span class="muted">No sync has been performed yet. ' +
-            'Configure the settings above and run the connector:<br>' +
-            '<code class="generated-code">cd integrations/sycope && python3 trueid_sync.py</code></span>';
-          return;
-        }
-        var when = sync.last_run_at ? new Date(sync.last_run_at).toLocaleString() : 'unknown';
-        var ok = sync.status === 'ok';
-        var statusClass = ok ? 'generated-status-ok' : 'generated-status-error';
-        var html = '<div class="generated-sync-layout">' +
-          '<span class="generated-sync-icon ' + statusClass + '">' + (ok ? '●' : '✗') + '</span>' +
-          '<div>' +
-          '<div>Last sync: <strong>' + escapeHtml(when) + '</strong></div>' +
-          '<div>Status: <span class="' + statusClass + '">' + escapeHtml(sync.status) + '</span></div>';
-        if (sync.records_synced !== undefined) {
-          html += '<div>Records synced: ' + escapeHtml(sync.records_synced) + '</div>';
-        }
-        if (sync.message) {
-          html += '<div class="generated-sync-message">Message: ' + escapeHtml(sync.message) + '</div>';
-        }
-        html += '</div></div>';
-        el.innerHTML = html;
+      function renderSyncStatus() {
+        document.getElementById('sync-status').textContent =
+          'No run data is available in this panel. Check integrations/sycope/state/last-run.json on the connector host for UTC time, result and counts.';
       }
 
       document.addEventListener('click', function (event) {

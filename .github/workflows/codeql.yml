@@ -15,10 +15,13 @@ on:
 jobs:
   analyze:
     name: Analyze (rust)
-    # CodeQL needs write access to upload results.
     permissions:
+      actions: read
       security-events: write
       contents: read
+    env:
+      # Private personal repositories have no GitHub Code Scanning inbox.
+      PRIVATE_PERSONAL: ${{ github.event.repository.private && github.event.repository.owner.type == 'User' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -45,3 +48,31 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:rust"
+          output: ${{ runner.temp }}/codeql-results
+          upload: ${{ env.PRIVATE_PERSONAL == 'true' && 'never' || 'always' }}
+          upload-database: ${{ env.PRIVATE_PERSONAL != 'true' }}
+
+      - name: Retain the private Rust report
+        if: env.PRIVATE_PERSONAL == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: codeql-rust
+          path: ${{ runner.temp }}/codeql-results/rust.sarif
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Check the private Rust report
+        if: env.PRIVATE_PERSONAL == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          count="$(jq -er '
+            .runs | select(type == "array" and length > 0) |
+            select(all(.[]; .tool.driver.name == "CodeQL" and (.results | type == "array"))) |
+            map(.results | length) | add
+          ' "$RUNNER_TEMP/codeql-results/rust.sarif")"
+          echo "CodeQL found $count Rust alerts. See the codeql-rust artifact." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$count" != 0 ]]; then
+            echo "::error::Review the Rust alerts in the codeql-rust artifact."
+            exit 1
+          fi

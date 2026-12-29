@@ -10,8 +10,19 @@ use std::time::Duration;
 
 static NEXT_TEST_IP: AtomicU32 = AtomicU32::new(10);
 
+fn required_setting(name: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| panic!("{name} is required. Run make test-integration"))
+}
+
 pub fn base_url() -> String {
-    std::env::var("TRUEID_TEST_URL").unwrap_or_else(|_| "http://127.0.0.1:3000".to_string())
+    required_setting("TRUEID_TEST_URL")
+}
+
+pub fn admin_pass() -> String {
+    required_setting("TRUEID_TEST_ADMIN_PASS")
 }
 
 fn base_url_parsed() -> Url {
@@ -42,6 +53,9 @@ impl Drop for SuiteLock {
 }
 
 pub async fn lock_suite() -> SuiteLock {
+    // Check both settings before any case can send a request.
+    base_url_parsed();
+    admin_pass();
     let path = std::env::temp_dir().join("trueid-integration-tests.lock");
     loop {
         match std::fs::create_dir(&path) {

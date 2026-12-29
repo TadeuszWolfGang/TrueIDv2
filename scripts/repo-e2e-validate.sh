@@ -19,8 +19,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REPORT_DIR="${ROOT_DIR}/validation-reports/repo-e2e-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "${REPORT_DIR}"
+mkdir -p "$ROOT_DIR/validation-reports"
+REPORT_DIR="$(mktemp -d "$ROOT_DIR/validation-reports/repo-e2e-XXXXXXXX")"
 
 BASE="${1:-${TRUEID_VALIDATE_BASE_URL:-http://127.0.0.1:3000}}"
 ADMIN_USER="${TRUEID_VALIDATE_ADMIN_USER:-${TRUEID_SMOKE_ADMIN_USER:-admin}}"
@@ -52,8 +52,9 @@ csrf_from_cookie() {
     grep trueid_csrf_token "${COOKIES}" 2>/dev/null | awk '{print $NF}'
 }
 
-info "Health and authentication"
-STATUS="$(curl_status "${BASE}/health")"
+info "Readiness and authentication"
+"$PYTHON_BIN" -I "$ROOT_DIR/scripts/check_readiness.py" "$BASE"
+STATUS="$(curl_status --max-time 3 "${BASE}/health")"
 if [ "${STATUS}" = "200" ]; then
     green "Health endpoint responds"
 else

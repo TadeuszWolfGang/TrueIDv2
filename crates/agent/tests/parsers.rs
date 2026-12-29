@@ -118,3 +118,13 @@ fn octet_counting_incomplete() {
     let result = parse_octet_frame(b"100 short");
     assert!(result.is_none(), "incomplete frame should return None");
 }
+
+#[test]
+fn local_logon_without_ip_cannot_stall_delivery_of_a_network_event() {
+    use net_identity_agent::transport::syslog::{ad_observation, windows_frame};
+    let mut ev = parse_ad_xml(EVENT_4624_XML).unwrap();
+    ev.ip = "-".to_owned();
+    assert!(windows_frame(ad_observation("dc", ev)).is_err());
+    let next = parse_ad_xml(EVENT_4624_XML).unwrap();
+    assert!(windows_frame(ad_observation("dc", next)).is_ok());
+}

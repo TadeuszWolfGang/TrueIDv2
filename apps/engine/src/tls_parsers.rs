@@ -19,75 +19,85 @@ pub(crate) fn extract_field_value(msg: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
-/// Parses AD TLS syslog message into identity event.
-///
-/// Parameters: `msg` - raw syslog payload.
-/// Returns: optional AD identity event.
-pub(crate) fn parse_tls_syslog_ad(msg: &str) -> Result<Option<IdentityEvent>> {
-    let payload = msg.split("TrueID-Agent: ").nth(1).unwrap_or("");
-    if !payload.starts_with("AD_LOGON") {
+/// Only the versioned Windows envelope carries source time and reliable evidence.
+/// Retain old key=value records in history without granting a session.
+pub(crate) fn parse_network_event(
+    msg: &str,
+    feed: crate::tls_listener::Feed,
+) -> Result<Option<trueid_common::intake::NetworkEvent>> {
+    use trueid_common::{
+        intake::NetworkEvent,
+        windows::{normalize_mac, Kind, Observation, PREFIX},
+    };
+    let kind = match feed {
+        crate::tls_listener::Feed::Ad => Kind::Ad,
+        crate::tls_listener::Feed::Dhcp => Kind::Dhcp,
+    };
+    let evidence = if msg.starts_with(PREFIX) {
+        let Some(w) = Observation::decode(msg) else {
+            return Ok(None);
+        };
+        if w.kind != kind {
+            return Ok(None);
+        }
+        w
+    } else {
+        let first = msg
+            .split_once("TrueID-Agent: ")
+            .and_then(|(_, s)| s.split_whitespace().next());
+        let field = |key| extract_field_value(msg, key);
+        match (first, kind) {
+            (Some("AD_LOGON"), Kind::Ad) | (Some("DHCP_LEASE"), Kind::Dhcp) => Observation {
+                kind,
+                raw_user: None,
+                dhcp_audit: false,
+                agent: String::new(),
+                source_time: None,
+                record_id: None,
+                ip: field("ip").unwrap_or_default(),
+                user: field(if kind == Kind::Dhcp {
+                    "hostname"
+                } else {
+                    "user"
+                })
+                .unwrap_or_default(),
+                mac: field("mac"),
+                port: field("port"),
+                lease_seconds: field("lease").and_then(|v| v.parse().ok()),
+                event_id: field("event_id").and_then(|v| v.parse().ok()),
+                status: field("status"),
+            },
+            (Some("VPN_SESSION"), _) => {
+                return Ok(parse_tls_syslog_vpn(msg)?.map(|event| NetworkEvent {
+                    event,
+                    windows: None,
+                    receipt: None,
+                }))
+            }
+            _ => return Ok(None),
+        }
+    };
+    let Ok(ip) = evidence.ip.parse() else {
         return Ok(None);
-    }
-    let get = |key: &str| -> Option<String> {
-        payload
-            .split_whitespace()
-            .find(|s| s.starts_with(&format!("{key}=")))
-            .and_then(|s| s.split_once('='))
-            .map(|(_, v)| v.to_string())
     };
-    let user = get("user").unwrap_or_default();
-    let ip_str = get("ip").unwrap_or_default();
-    let ip: std::net::IpAddr = match ip_str.parse() {
-        Ok(ip) => ip,
-        Err(_) => return Ok(None),
+    let (source, confidence_score) = match kind {
+        Kind::Ad => (SourceType::AdLog, 90),
+        Kind::Dhcp => (SourceType::DhcpLease, 60),
     };
-    Ok(Some(IdentityEvent {
-        source: SourceType::AdLog,
+    let event = IdentityEvent {
+        source,
         ip,
-        user,
-        timestamp: Utc::now(),
+        user: evidence.user.clone(),
+        timestamp: evidence.source_time.unwrap_or_else(Utc::now),
         raw_data: msg.to_string(),
-        mac: None,
-        confidence_score: 90,
+        mac: evidence.mac.as_deref().and_then(normalize_mac),
+        confidence_score,
+    };
+    Ok(Some(NetworkEvent {
+        event,
+        windows: Some(Box::new(evidence)),
+        receipt: None,
     }))
-}
-
-/// Parses DHCP TLS syslog message into identity event and DHCP options.
-///
-/// Parameters: `msg` - raw syslog payload.
-/// Returns: optional tuple `(event, options55)`.
-pub(crate) fn parse_tls_syslog_dhcp(msg: &str) -> Result<Option<(IdentityEvent, Option<String>)>> {
-    let payload = msg.split("TrueID-Agent: ").nth(1).unwrap_or("");
-    if !payload.starts_with("DHCP_LEASE") {
-        return Ok(None);
-    }
-    let get = |key: &str| -> Option<String> {
-        payload
-            .split_whitespace()
-            .find(|s| s.starts_with(&format!("{key}=")))
-            .and_then(|s| s.split_once('='))
-            .map(|(_, v)| v.to_string())
-    };
-    let ip_str = get("ip").unwrap_or_default();
-    let ip: std::net::IpAddr = match ip_str.parse() {
-        Ok(ip) => ip,
-        Err(_) => return Ok(None),
-    };
-    let mac = get("mac");
-    let hostname = get("hostname").unwrap_or_default();
-    let options55 = get("options55");
-    Ok(Some((
-        IdentityEvent {
-            source: SourceType::DhcpLease,
-            ip,
-            user: hostname,
-            timestamp: Utc::now(),
-            raw_data: msg.to_string(),
-            mac,
-            confidence_score: 60,
-        },
-        options55,
-    )))
 }
 
 /// Parses a TLS-transported VPN session message.

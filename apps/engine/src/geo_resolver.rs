@@ -43,9 +43,8 @@ impl GeoResolver {
             std::fs::read(path)
                 .ok()
                 .and_then(|bytes| Reader::from_source(bytes).ok())
-                .map(|r| {
+                .inspect(|_| {
                     info!(path = %path, "GeoIP database loaded");
-                    r
                 })
         });
         Self { reader, pool }

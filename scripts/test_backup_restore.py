@@ -512,7 +512,14 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, self._note(result))
             self.assertEqual(self._read_backup(self._published()[0]),
                              [(1, "before-wal", 0), (2, "committed-in-wal", 7)])
+            self.assertEqual((self.root / "inspected.db").read_bytes()[18:20], b"\x01\x01")
+            self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertTrue(Path(str(source) + "-wal").exists(), "LIVE_WAL_REMOVED")
+            self._db(self.target, "old-target")
+            restored = self._restore(self._published()[0])
+            self.assertEqual(restored.returncode, 0, self._note(restored))
+            self.assertEqual(self._rows(self.target),
+                             [(1, "before-wal", 0), (2, "committed-in-wal", 7)])
 
     def test_backup_publishes_private_valid_object_without_raw_final_files(self):
         self._db(self.work / "net-identity.db", "private")

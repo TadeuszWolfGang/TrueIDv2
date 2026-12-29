@@ -400,7 +400,7 @@ pub(crate) async fn flows(
          FROM events e
          LEFT JOIN mappings m ON m.ip = e.ip
          LEFT JOIN subnets s ON s.id = m.subnet_id
-         WHERE e.timestamp >= datetime('now', '-' || ? || ' minutes')
+         WHERE e.timestamp_utc >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ? || ' minutes')
          ORDER BY e.timestamp DESC
          LIMIT 300",
     )

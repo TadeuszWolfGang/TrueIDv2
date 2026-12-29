@@ -1,10 +1,12 @@
-//! Event collectors: Windows Event Log subscription and XML parsers.
+//! Event collectors: Windows Event Log subscriptions and DHCP audit files.
 
 use anyhow::{anyhow, Result};
 use quick_xml::{escape::resolve_xml_entity, events::BytesRef};
 
 pub mod ad_events;
+pub mod dhcp_audit;
 pub mod dhcp_events;
+#[cfg(windows)]
 pub mod evtlog;
 
 pub(super) fn decode_xml_reference(reference: &BytesRef<'_>) -> Result<String> {
