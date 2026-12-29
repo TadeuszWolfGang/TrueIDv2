@@ -646,7 +646,7 @@ async fn auth_delete(app: &Router, cookie: &str, uri: &str) -> (StatusCode, Valu
 fn ensure_test_encryption_key() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        std::env::set_var("CONFIG_ENCRYPTION_KEY", "ab".repeat(32));
+        std::env::set_var("CONFIG_ENCRYPTION_KEY", auth::generate_random_hex(32));
     });
 }
 

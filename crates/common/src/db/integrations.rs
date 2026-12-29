@@ -71,7 +71,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{init_db, read_key};
+    use crate::db::{init_db, read_key, test_key_material};
     use std::ffi::OsStr;
 
     #[test]
@@ -81,10 +81,15 @@ mod tests {
             std::process::id(),
             rand::random::<u64>()
         ));
-        let raw = "aB".repeat(32);
+        let (expected, raw) = test_key_material();
         let direct = Some(OsStr::new(&raw));
         assert!(read_key(None, None).unwrap().is_none());
-        assert_eq!(read_key(None, direct).unwrap(), Some([0xab; 32]));
+        assert_eq!(read_key(None, direct).unwrap(), Some(expected));
+        let upper = raw.to_ascii_uppercase();
+        assert_eq!(
+            read_key(None, Some(OsStr::new(&upper))).unwrap(),
+            Some(expected)
+        );
         assert!(read_key(Some(&path), None).is_err());
         assert!(read_key(Some(&path), direct).is_err());
         for invalid in [
@@ -110,10 +115,11 @@ mod tests {
     #[tokio::test]
     async fn every_enabled_integration_must_be_readable_and_is_rechecked() {
         let mut db = init_db("sqlite::memory:").await.unwrap();
-        db.encryption_key = Some([41; 32]);
+        let key = rand::random();
+        db.encryption_key = Some(key);
         let secret = "private-fixture-value";
         let credential = db.encrypt_config_value(secret).unwrap();
-        let other = Db::new(db.pool().clone(), None, Some([42; 32]));
+        let other = Db::new(db.pool().clone(), None, Some(rand::random()));
         let foreign = other.encrypt_config_value(secret).unwrap();
         for (kind, setup, fix, disable) in [
             (
@@ -168,14 +174,14 @@ mod tests {
                 .await
                 .unwrap();
             db.check_ready().await.unwrap();
-            db.encryption_key = Some([41; 32]);
+            db.encryption_key = Some(key);
         }
     }
 
     #[tokio::test]
     async fn channel_type_json_and_secrets_are_checked_without_echoing_input() {
         let mut db = init_db("sqlite::memory:").await.unwrap();
-        db.encryption_key = Some([11; 32]);
+        db.encryption_key = Some(rand::random());
         let raw = r#"{"type":"webhook","url":"https://example.test/secret-path?token=hidden"}"#;
         let stored = db.encrypt_config_value(raw).unwrap();
         let channel = db.decode_channel("webhook", &stored).unwrap();
@@ -207,7 +213,7 @@ mod tests {
             .await
             .unwrap();
         db.check_ready().await.unwrap();
-        db.encryption_key = Some([12; 32]);
+        db.encryption_key = Some(rand::random());
         assert!(db.check_ready().await.is_err());
         sqlx::query("UPDATE notification_channels SET enabled=0")
             .execute(db.pool())

@@ -1,11 +1,13 @@
 //! Source priorities and defaults shared by both SQLite writers.
 use super::{identity, source_to_str, Db};
+use crate::model::parse_source;
 use crate::model::SourceType::{
     self, AdLog, DhcpLease, Manual, Radius, VpnAnyConnect, VpnFortinet, VpnGlobalProtect,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::SqliteConnection;
 use std::collections::HashMap;
 
@@ -49,30 +51,67 @@ fn validate<const N: usize>(rules: &[SourceRule; N], expected: [SourceType; N]) 
     Ok(())
 }
 
+// The HTTP extractor has already parsed JSON. Read only the fixed, flat
+// policy fields and reject oversized groups before walking their entries.
+fn parse_rules<const N: usize>(
+    value: &Value,
+    expected: [SourceType; N],
+) -> Result<[SourceRule; N]> {
+    let rows = value.as_array().context("expected source rule array")?;
+    ensure!(rows.len() == N, "expected exactly {N} source rules");
+    let mut rules = expected.map(|name| SourceRule {
+        name,
+        priority: 0,
+        default_confidence: 0,
+    });
+    for (rule, row) in rules.iter_mut().zip(rows) {
+        let fields = row.as_object().context("expected source rule object")?;
+        ensure!(fields.len() == 3, "invalid source rule fields");
+        let name = row["name"]
+            .as_str()
+            // The import-only alias "Dhcp" is not a policy source name.
+            .filter(|s| *s != "Dhcp")
+            .and_then(parse_source)
+            .context("invalid source name")?;
+        let number = |value: &Value| {
+            value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .context("expected unsigned integer source setting")
+        };
+        *rule = SourceRule {
+            name,
+            priority: number(&row["priority"])?,
+            default_confidence: number(&row["default_confidence"])?,
+        };
+    }
+    validate(&rules, expected)?;
+    Ok(rules)
+}
+
 impl SourcePolicyUpdate {
-    pub fn parse(json: serde_json::Value) -> Result<Self> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Request {
-            sources: [SourceRule; 4],
-            vpn: Option<[SourceRule; 3]>,
-            version: Option<i64>,
-        }
+    pub fn parse(json: Value) -> Result<Self> {
+        let fields = json.as_object().context("expected source policy object")?;
         ensure!(
-            !json.get("vpn").is_some_and(serde_json::Value::is_null)
-                && !json.get("version").is_some_and(serde_json::Value::is_null),
-            "vpn and version cannot be null"
+            fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "sources" | "vpn" | "version")),
+            "invalid source policy fields"
         );
-        let body: Request = serde_json::from_value(json).context("invalid source policy format")?;
-        validate(&body.sources, CORE)?;
-        if let Some(vpn) = &body.vpn {
-            validate(vpn, VPN)?;
-        }
-        ensure!(body.version.is_none_or(|v| v > 0), "invalid policy version");
+        let sources = parse_rules(&json["sources"], CORE)?;
+        let vpn = fields.get("vpn").map(|v| parse_rules(v, VPN)).transpose()?;
+        let version = fields
+            .get("version")
+            .map(|v| {
+                v.as_i64()
+                    .filter(|n| *n > 0)
+                    .context("invalid policy version")
+            })
+            .transpose()?;
         Ok(Self {
-            sources: body.sources,
-            vpn: body.vpn,
-            version: body.version,
+            sources,
+            vpn,
+            version,
         })
     }
 }
@@ -206,5 +245,51 @@ impl Db {
         }
         tx.commit().await?;
         Ok(Some(saved))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn policy() -> Value {
+        let rule = |name| json!({"name": name, "priority": 10, "default_confidence": 100});
+        json!({"sources": CORE.map(rule), "vpn": VPN.map(rule), "version": 1})
+    }
+
+    #[test]
+    fn policy_accepts_legacy_omissions_and_both_vpn_spellings() {
+        let mut body = policy();
+        let legacy = SourcePolicyUpdate::parse(json!({"sources": body["sources"]})).unwrap();
+        assert!(legacy.vpn.is_none() && legacy.version.is_none());
+        let original = SourcePolicyUpdate::parse(body.clone()).unwrap();
+        for (row, name) in body["vpn"].as_array_mut().unwrap().iter_mut().zip(VPN) {
+            row["name"] = json!(source_to_str(name));
+        }
+        let aliased = SourcePolicyUpdate::parse(body).unwrap();
+        assert_eq!(aliased.vpn, original.vpn);
+        assert_eq!(aliased.version, Some(1));
+    }
+
+    #[test]
+    fn policy_rejects_non_object_shapes_and_unknown_or_ambiguous_values() {
+        let mut body = policy();
+        body["unknown"] = json!(true);
+        assert!(SourcePolicyUpdate::parse(body).is_err());
+        for (path, value) in [
+            ("/version", Value::Null),
+            ("/version", json!(0)),
+            ("/version", json!(u64::MAX)),
+            ("/sources/0", json!(["Radius", 10, 100])),
+            ("/sources/0/name", json!({"Radius":null})),
+            ("/sources/2/name", json!("Dhcp")),
+            ("/sources/0/priority", json!(256)),
+            ("/vpn/0/default_confidence", json!("90")),
+        ] {
+            let mut body = policy();
+            *body.pointer_mut(path).unwrap() = value;
+            assert!(SourcePolicyUpdate::parse(body).is_err(), "{path}");
+        }
     }
 }
