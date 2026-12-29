@@ -2045,7 +2045,7 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
 name = "net-identity-adapter-ad-logs"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "net-identity-adapter-dhcp-logs"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "net-identity-adapter-radius"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "net-identity-agent"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "net-identity-ingest"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "tracing",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "net-identity-utils"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "radius",
@@ -3848,7 +3848,7 @@ dependencies = [
 
 [[package]]
 name = "trueid-agent-wire"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "chrono",
  "serde",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "trueid-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "trueid-common"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3893,7 +3893,7 @@ dependencies = [
 
 [[package]]
 name = "trueid-engine"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3929,7 +3929,7 @@ dependencies = [
 
 [[package]]
 name = "trueid-integration-tests"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -3941,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "trueid-web"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "axum",

@@ -16,7 +16,6 @@ use chrono::Utc;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast;
@@ -25,7 +24,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
 use trueid_common::db::{Db, SourcePolicyUpdate, KEY_CHECK_HEADER, KEY_CHECK_MARKER};
 use trueid_common::live_event::LiveEvent;
-use trueid_common::model::{AdapterStatus, IdentityEvent, SourceType};
+use trueid_common::model::{AdapterStatus, IdentityEvent, ManualEventRequest, SourceType};
 
 /// Shared state for the engine admin API.
 #[derive(Clone)]
@@ -432,36 +431,16 @@ async fn set_source_priority(
 
 // ── E9: Manual Mapping ──────────────────────────────────────
 
-#[derive(Deserialize)]
-struct CreateMappingRequest {
-    ip: String,
-    user: String,
-    mac: Option<String>,
-    confidence_score: Option<u8>,
-}
-
 async fn create_manual_mapping(
     State(s): State<EngineAdminState>,
-    Json(body): Json<CreateMappingRequest>,
+    Json(body): Json<ManualEventRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let ip: IpAddr = body.ip.parse().map_err(|_| {
+    let ip = body.validate().map_err(|message| {
         (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "invalid IP address"})),
+            Json(serde_json::json!({"error": message})),
         )
     })?;
-    if body.user.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "user must not be empty"})),
-        ));
-    }
-    if body.confidence_score.is_some_and(|score| score > 100) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error":"confidence_score must be 0..100"})),
-        ));
-    }
     let vendor = body
         .mac
         .as_deref()

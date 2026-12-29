@@ -6536,6 +6536,24 @@ async fn test_oidc_config_admin_crud() {
     );
     assert_eq!(after["client_id"], json!("client-oidc-admin"));
     assert!(after.get("client_secret").is_none());
+    assert_eq!(after["role_mapping"], json!(r#"{"grp-admin":"Admin"}"#));
+
+    let mut update = after.clone();
+    update["provider_name"] = json!("Not persisted");
+    for invalid in [
+        r#"{"group":"Root"}"#,
+        r#"{"group":"Viewer","group":"Admin"}"#,
+        r#"{"group":{"role":"Admin"}}"#,
+        "[]",
+    ] {
+        update["role_mapping"] = json!(invalid);
+        let (status, err) = auth_put(&app, &cookie, "/api/v2/admin/oidc/config", &update).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err["code"], "INVALID_INPUT");
+    }
+    let (status, saved) = auth_get(&app, &cookie, "/api/v2/admin/oidc/config").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved, after);
 }
 
 #[tokio::test]
@@ -7943,6 +7961,86 @@ async fn test_brace_path_param_routes_reach_handlers() {
         body.is_array(),
         "port by mac must return a JSON array: {body}"
     );
+}
+
+#[tokio::test]
+async fn manual_mapping_rejects_bad_requests_before_contacting_the_engine() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let engine = Router::new().route(
+        "/engine/mappings",
+        axum::routing::post(move |body: axum::Json<Value>| {
+            count.fetch_add(1, Ordering::Relaxed);
+            async move { (StatusCode::CREATED, body) }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, engine).await.unwrap() });
+    let (app, _) = build_test_app_with_engine_url(url).await;
+    let cookie = login_and_get_cookie(&app, "testadmin", "testpassword123").await;
+    let path = "/api/v1/mappings";
+    for body in [
+        json!({}),
+        json!(["192.0.2.1", "alex", null, 50]),
+        json!({"user":"alex"}),
+        json!({"ip":"192.0.2.1"}),
+        json!({"ip":"invalid","user":"alex"}),
+        json!({"ip":"192.0.2.1","user":false}),
+        json!({"ip":"192.0.2.1","user":"  "}),
+        json!({"ip":"192.0.2.1","user":"alex","mac":1}),
+        json!({"ip":"192.0.2.1","user":"alex","confidence_score":-1}),
+        json!({"ip":"192.0.2.1","user":"alex","confidence_score":101}),
+    ] {
+        let (status, error) = auth_post(&app, &cookie, path, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error["code"], "INVALID_INPUT");
+    }
+    for (content_type, body, expected) in [
+        (None, Body::empty(), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (
+            Some("text/plain"),
+            Body::from("{}"),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            Some("application/json"),
+            Body::from("{"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some("application/json"),
+            Body::from(vec![b' '; 2 * 1024 * 1024 + 1]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("cookie", cookie.as_str())
+            .header("x-csrf-token", csrf_from_cookie(&cookie));
+        if let Some(value) = content_type {
+            req = req.header(header::CONTENT_TYPE, value);
+        }
+        let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), expected);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["code"], "INVALID_INPUT");
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    for body in [
+        json!({"ip":"192.0.2.1","user":"alex"}),
+        json!({"ip":"2001:db8::1","user":"alex","mac":null,"confidence_score":100}),
+    ] {
+        let (status, echoed) = auth_post(&app, &cookie, path, &body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(echoed, body);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    server.abort();
 }
 
 /// Regression: `DELETE /api/v1/mappings/{ip}` reaches the engine and relays its 204.

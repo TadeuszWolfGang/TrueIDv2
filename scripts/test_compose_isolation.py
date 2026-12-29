@@ -71,7 +71,7 @@ exec "$REAL_DOCKER" "$@"
 if [ "$1" = -m ] && [ "$2" = venv ]; then
   mkdir -p "$3/bin"
   printf '%s\n' '#!/bin/sh' 'if [ "$1" = -m ]; then exit 0; fi' 'exec "$REAL_PYTHON" "$@"' > "$3/bin/python"
-  printf '%s\n' '#!/bin/sh' 'echo "Operations: 5 selected /"' > "$3/bin/schemathesis"
+  printf '%s\n' '#!/bin/sh' 'echo "Operations: 6 selected / 112 total"' 'echo "Tested: 6"' > "$3/bin/schemathesis"
   chmod +x "$3/bin/"*
 elif [ "$1" = -I ] || [ "$1" = -c ] || [ "$1" = - ]; then
   exec "$REAL_PYTHON" "$@"

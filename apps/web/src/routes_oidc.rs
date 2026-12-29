@@ -6,7 +6,8 @@ use axum::{
     response::{IntoResponse, Redirect},
     Json,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -387,13 +388,8 @@ pub async fn update_config(
             "default_role must be Admin/Operator/Viewer",
         )
     })?;
-    if serde_json::from_str::<Value>(&body.role_mapping).is_err() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            error::INVALID_INPUT,
-            "role_mapping must be valid JSON",
-        ));
-    }
+    parse_role_mapping(&body.role_mapping)
+        .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, error::INVALID_INPUT, message))?;
     // Issuer must be HTTPS (loopback HTTP allowed only in dev mode).
     crate::oidc::validate_issuer_url(body.issuer_url.trim(), state.dev_mode).map_err(|e| {
         ApiError::new(
@@ -538,6 +534,51 @@ fn append_header_cookie(resp: &mut axum::response::Response, cookie: String) {
     }
 }
 
+// The API and database store a JSON string. Bound it before parsing, and
+// decode only one flat object, with no arbitrary JSON values or nested data.
+const MAX_ROLE_MAPPING_BYTES: usize = 64 * 1024;
+
+struct RoleMappingVisitor;
+
+impl<'de> Visitor<'de> for RoleMappingVisitor {
+    type Value = HashMap<String, UserRole>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a mapping of unique group names to TrueID roles")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+        let mut roles = HashMap::new();
+        while let Some((group, role)) = entries.next_entry::<String, String>()? {
+            if group.trim().is_empty() || group.chars().any(char::is_control) {
+                return Err(A::Error::custom("invalid group name"));
+            }
+            let role = role
+                .parse::<UserRole>()
+                .map_err(|_| A::Error::custom("invalid role"))?;
+            // A normal map deserializer would silently accept the last value.
+            if roles.insert(group, role).is_some() {
+                return Err(A::Error::custom("duplicate group name"));
+            }
+        }
+        Ok(roles)
+    }
+}
+
+fn parse_role_mapping(input: &str) -> Result<HashMap<String, UserRole>, &'static str> {
+    if input.len() > MAX_ROLE_MAPPING_BYTES {
+        return Err("role_mapping exceeds 64 KiB");
+    }
+    let mut parser = serde_json::Deserializer::from_str(input);
+    let roles = parser.deserialize_map(RoleMappingVisitor).map_err(|_| {
+        "role_mapping must be a JSON object mapping unique, nonempty groups to Admin, Operator or Viewer"
+    })?;
+    parser
+        .end()
+        .map_err(|_| "unexpected data after role_mapping")?;
+    Ok(roles)
+}
+
 fn resolve_role(
     claims: &crate::oidc::IdTokenClaims,
     cfg: &crate::oidc::OidcConfig,
@@ -553,31 +594,36 @@ fn resolve_role(
     if role_claim.is_empty() {
         return Ok(default_role);
     }
-    let mapping: HashMap<String, String> =
-        serde_json::from_str(&cfg.role_mapping).unwrap_or_default();
-    let claim_value = claims.extra.get(role_claim);
-    let mut incoming_roles = Vec::<String>::new();
-    if let Some(v) = claim_value {
-        match v {
-            Value::String(s) => incoming_roles.push(s.clone()),
-            Value::Array(arr) => {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        incoming_roles.push(s.to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for role_name in incoming_roles {
-        if let Some(mapped) = mapping.get(&role_name) {
-            if let Ok(role) = mapped.parse::<UserRole>() {
-                return Ok(role);
-            }
-        }
-    }
-    Ok(default_role)
+    role_for_claim(
+        claims.extra.get(role_claim),
+        &cfg.role_mapping,
+        default_role,
+    )
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error::INTERNAL_ERROR,
+            "Invalid stored OIDC role mapping",
+        )
+    })
+}
+
+fn role_for_claim(
+    claim: Option<&Value>,
+    role_mapping: &str,
+    default_role: UserRole,
+) -> Result<UserRole, &'static str> {
+    // Invalid legacy settings must not silently grant the default role.
+    let roles = parse_role_mapping(role_mapping)?;
+    let matched = match claim {
+        Some(Value::String(group)) => roles.get(group),
+        Some(Value::Array(groups)) => groups
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(|group| roles.get(group)),
+        _ => None,
+    };
+    Ok(matched.copied().unwrap_or(default_role))
 }
 
 fn normalize_username(input: &str) -> String {
@@ -599,4 +645,58 @@ fn normalize_username(input: &str) -> String {
 fn build_clear_cookie(name: &str, dev_mode: bool) -> String {
     let secure = if dev_mode { "" } else { "; Secure" };
     format!("{name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn oidc_mapping_preserves_group_names_and_claim_order() {
+        let mapping = r#"{"Réseau Ops":"Operator","CN=Admins,OU=IT":"Admin","read":"Viewer"}"#;
+        let groups = json!(["other", 17, "Réseau Ops", "CN=Admins,OU=IT"]);
+        assert_eq!(
+            role_for_claim(Some(&groups), mapping, UserRole::Viewer),
+            Ok(UserRole::Operator)
+        );
+        assert_eq!(
+            role_for_claim(Some(&json!("CN=Admins,OU=IT")), mapping, UserRole::Viewer),
+            Ok(UserRole::Admin)
+        );
+        assert_eq!(
+            role_for_claim(Some(&json!("read")), mapping, UserRole::Admin),
+            Ok(UserRole::Viewer)
+        );
+        assert_eq!(
+            role_for_claim(None, "{}", UserRole::Viewer),
+            Ok(UserRole::Viewer)
+        );
+    }
+
+    #[test]
+    fn oidc_invalid_stored_mapping_never_grants_default_role() {
+        for mapping in [
+            "[]",
+            "null",
+            "{} {}",
+            r#"{" ":"Admin"}"#,
+            r#"{"bad\nname":"Operator"}"#,
+            r#"{"ops":"Viewer","\u006fps":"Admin"}"#,
+            r#"{"ops":"Unknown"}"#,
+            r#"{"ops":{"Admin":null}}"#,
+            r#"{"ops":["Admin"]}"#,
+            r#"{"ops":false}"#,
+        ] {
+            assert!(role_for_claim(None, mapping, UserRole::Admin).is_err());
+        }
+    }
+
+    #[test]
+    fn oidc_mapping_enforces_byte_limit_before_parsing() {
+        let mut mapping = format!("{{}}{}", " ".repeat(MAX_ROLE_MAPPING_BYTES - 2));
+        assert!(parse_role_mapping(&mapping).is_ok());
+        mapping.push(' ');
+        assert!(parse_role_mapping(&mapping).is_err());
+    }
 }

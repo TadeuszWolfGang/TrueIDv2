@@ -3,6 +3,15 @@
 All notable changes to TrueID are documented here.  
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [0.8.1] — 2026-12-29
+
+### Fixed
+
+- OIDC role mappings are validated before saving and when resolving group claims. Duplicate groups, unknown roles, nested values and inputs over 64 KiB are rejected. Check existing mappings before upgrading. An invalid mapping with a configured role claim blocks OIDC sign-in until an administrator corrects it.
+- Manual mappings now use the same validation in web and engine. Invalid requests return structured client errors before forwarding. OpenAPI describes malformed input, unsupported content types, body size limits and upstream failures.
+- Container builds in the security workflow supply temporary runtime settings. The local and CI API checks require all six operations on the five selected paths. The local script propagates test failures even when the expected operation count is present.
+- The native HTTPS check runs engine migrations first, then verifies database access and the web service's behavior while the engine is offline.
+
 ## [Unreleased] — dependency majors batch 4 2026-09-23
 
 ### Fixed

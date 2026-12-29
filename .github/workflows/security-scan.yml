@@ -129,7 +129,16 @@ jobs:
           docker pull aquasec/trivy:0.57.1
 
       - name: Build images
-        run: docker compose build
+        run: |
+          set -euo pipefail
+          # Compose validates runtime variables even for a build without containers.
+          # Scope fresh values to this step. No production secrets or build args.
+          for name in RADIUS_SECRET JWT_SECRET ENGINE_SERVICE_TOKEN CONFIG_ENCRYPTION_KEY; do
+            value="$(openssl rand -hex 32)"
+            echo "::add-mask::$value"
+            export "$name=$value"
+          done
+          docker compose build
 
       - name: Trivy scan engine image
         run: |
@@ -476,7 +485,9 @@ jobs:
             --max-examples 25 \
             --report-junit-path security-reports/schemathesis-junit.xml \
             2>&1 | tee security-reports/schemathesis.txt
-          grep -Eq 'Operations:[[:space:]]+5 selected /' security-reports/schemathesis.txt
+          # Five paths, six operations including both GET and POST on mappings.
+          grep -Eq 'Operations:[[:space:]]+6 selected /' security-reports/schemathesis.txt
+          grep -Eq 'Tested:[[:space:]]+6([[:space:]]|$)' security-reports/schemathesis.txt
 
       - name: Upload security artifacts
         uses: actions/upload-artifact@v7
