@@ -387,7 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_client_secret_requires_the_original_key() {
-        let db = trueid_common::db::init_db_with_key("sqlite::memory:", Some([13; 32]))
+        let db = trueid_common::db::init_db_with_key("sqlite::memory:", Some(rand::random()))
             .await
             .unwrap();
         let encrypted = db.encrypt_config_value("fixture").unwrap();
@@ -398,7 +398,7 @@ mod tests {
             .unwrap();
         let loaded = super::load_oidc_config(&db).await.unwrap();
         assert_eq!(loaded.client_secret, "fixture");
-        let wrong = super::Db::new(db.pool().clone(), None, Some([17; 32]));
+        let wrong = super::Db::new(db.pool().clone(), None, Some(rand::random()));
         assert!(super::load_oidc_config(&wrong).await.is_err());
     }
 
@@ -445,7 +445,7 @@ mod tests {
             userinfo_endpoint: Some("https://issuer.example.com/userinfo".to_string()),
             jwks_uri: "https://issuer.example.com/jwks".to_string(),
             client_id: "client-123".to_string(),
-            client_secret: "secret".to_string(),
+            client_secret: crate::auth::generate_random_hex(32),
             redirect_uri: "https://trueid.example.com/api/auth/oidc/callback".to_string(),
             scopes: "openid profile email".to_string(),
         };
@@ -584,7 +584,7 @@ mod tests {
             userinfo_endpoint: None,
             jwks_uri,
             client_id: TEST_CLIENT_ID.to_string(),
-            client_secret: "test-secret".to_string(),
+            client_secret: crate::auth::generate_random_hex(32),
             redirect_uri: "https://trueid.example.com/api/auth/oidc/callback".to_string(),
             scopes: "openid profile email".to_string(),
         }

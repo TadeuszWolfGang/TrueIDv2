@@ -891,13 +891,18 @@ fn read_key(file: Option<&Path>, direct: Option<&std::ffi::OsStr>) -> Result<Opt
         hex.len() == 64 && hex.is_ascii() && hex.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid configuration key"
     );
-    let mut key = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let hi = hex_nibble(chunk[0]);
-        let lo = hex_nibble(chunk[1]);
-        key[i] = (hi << 4) | lo;
-    }
+    // The exact length check above guarantees 32 complete pairs.
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    let pairs: &[[u8; 2]; 32] = pairs.try_into().context("invalid configuration key")?;
+    let key = pairs.map(|[hi, lo]| (hex_nibble(hi) << 4) | hex_nibble(lo));
     Ok(Some(key))
+}
+
+#[cfg(test)]
+fn test_key_material() -> ([u8; 32], String) {
+    let key = rand::random::<[u8; 32]>();
+    let hex = key.iter().map(|b| format!("{b:02x}")).collect();
+    (key, hex)
 }
 
 /// Converts an ASCII hex char to its 4-bit value.

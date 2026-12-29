@@ -309,12 +309,12 @@ pub async fn rotate_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::init_db_with_key;
+    use crate::db::{init_db_with_key, test_key_material};
     use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     fn legacy(key: &[u8; 32]) -> String {
-        let nonce = [7u8; 12];
+        let nonce = rand::random::<[u8; 12]>();
         let cipher = Aes256Gcm::new(key.into());
         let mut bytes = nonce.to_vec();
         bytes.extend(cipher.encrypt((&nonce).into(), &b"fixture"[..]).unwrap());
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn header_is_authenticated_and_legacy_is_readable() -> Result<()> {
-        let key = [1; 32];
+        let key = rand::random();
         assert_eq!(decrypt_value(&key, &legacy(&key))?, "fixture");
         let value = encrypt_value(&key, "fixture")?;
         assert_eq!(decrypt_value(&key, &value)?, "fixture");
@@ -331,7 +331,7 @@ mod tests {
         for bad in [
             stripped,
             value.replace(":v1:", ":v2:"),
-            value.replace(&key_id(&key), &key_id(&[2; 32])),
+            value.replace(&key_id(&key), &key_id(&rand::random())),
             format!("{}{}", super::super::envelope(&key), &legacy(&key)[4..]),
             "enc:abc".to_string(),
         ] {
@@ -343,9 +343,10 @@ mod tests {
     fn work() -> Result<Scratch> {
         let dir = std::env::temp_dir().join(format!("rotation-{:032x}", rand::random::<u128>()));
         fs::create_dir(&dir)?;
-        for (file, value) in [("old", "01"), ("new", "02"), ("other", "03")] {
+        for file in ["old", "new", "other"] {
             let path = dir.join(file);
-            fs::write(&path, value.repeat(32))?;
+            let (_, hex) = test_key_material();
+            fs::write(&path, hex)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -360,12 +361,13 @@ mod tests {
         let work = work()?;
         let path = |name: &str| work.0.join(name);
         let (source, target, old, new) = (path("source"), path("target"), path("old"), path("new"));
+        let original_key = load(&old)?;
         let db = init_db_with_key(
             &format!("sqlite://{}?mode=rwc", source.display()),
-            Some([1; 32]),
+            Some(original_key),
         )
         .await?;
-        let cipher = legacy(&[1; 32]);
+        let cipher = legacy(&original_key);
         db.set_config("sycope_login", "account").await?;
         for query in [
             "INSERT OR REPLACE INTO config(key,value) VALUES('sycope_pass',?)",
@@ -403,9 +405,9 @@ mod tests {
         let next = path("next");
         rotate_snapshot(&target, &next, &new, &path("other")).await?;
         let url = format!("sqlite://{}", next.display());
-        assert!(init_db_with_key(&url, Some([2; 32])).await.is_err());
+        assert!(init_db_with_key(&url, Some(load(&new)?)).await.is_err());
         assert!(init_db_with_key(&url, None).await.is_err());
-        let db = init_db_with_key(&url, Some([3; 32])).await?;
+        let db = init_db_with_key(&url, Some(load(&path("other"))?)).await?;
         assert!(db.set_config(MARKER, "").await.is_err());
         assert_eq!(
             db.get_config("sycope_pass").await?.as_deref(),
@@ -440,11 +442,12 @@ mod tests {
         let work = work()?;
         let path = |name: &str| work.0.join(name);
         let (source, target, old, new) = (path("source"), path("target"), path("old"), path("new"));
+        let original_key = load(&old)?;
         let url = format!("sqlite://{}?mode=rwc", source.display());
-        let db = init_db_with_key(&url, Some([1; 32])).await?;
+        let db = init_db_with_key(&url, Some(original_key)).await?;
         db.pool().close().await;
         assert!(rotate_snapshot(&source, &target, &old, &new).await.is_err());
-        let db = init_db_with_key(&url, Some([1; 32])).await?;
+        let db = init_db_with_key(&url, Some(original_key)).await?;
         db.set_config("sycope_login", "account").await?;
         db.set_config("sycope_pass", "fixture").await?;
         // Simulate two valid new envelopes with different plaintext than the
@@ -471,11 +474,12 @@ mod tests {
         let work = work()?;
         let path = |name: &str| work.0.join(name);
         let (source, target, old, new) = (path("source"), path("target"), path("old"), path("new"));
+        let original_key = load(&old)?;
         let url = format!("sqlite://{}?mode=rwc", source.display());
-        let db = init_db_with_key(&url, Some([1; 32])).await?;
+        let db = init_db_with_key(&url, Some(original_key)).await?;
         db.set_config("sycope_login", "login").await?;
         sqlx::query("UPDATE oidc_config SET client_secret_enc=?")
-            .bind(legacy(&[1; 32]))
+            .bind(legacy(&original_key))
             .execute(db.pool())
             .await?;
         // Simulate an interrupted write after the config row has been changed.
@@ -493,7 +497,7 @@ mod tests {
         assert!(error.to_string().contains("interrupt"));
         assert!(!target.exists());
         assert_eq!(fs::read(&source)?, original);
-        let db = init_db_with_key(&url, Some([1; 32])).await?;
+        let db = init_db_with_key(&url, Some(original_key)).await?;
         sqlx::query("DROP TRIGGER stop_write")
             .execute(db.pool())
             .await?;
