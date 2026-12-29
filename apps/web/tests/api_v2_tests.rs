@@ -7740,6 +7740,49 @@ fn test_openapi_conflicts_guardrails() {
     );
 }
 
+#[tokio::test]
+async fn oversized_get_target_matches_openapi_before_routing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let doc = openapi_text();
+    let response = yaml_block(&doc, "UriTooLong", 4);
+    assert!(response.contains("description:"));
+    for path in [
+        "/lookup/{ip}",
+        "/api/v1/mappings",
+        "/api/v2/timeline/ip/{ip}",
+        "/api/v2/timeline/user/{user}",
+        "/api/v2/timeline/mac/{mac}",
+    ] {
+        let get = yaml_block(&yaml_block(&doc, path, 2), "get", 4);
+        let responses = yaml_block(&get, "responses", 6);
+        assert!(
+            responses.contains("'414': { $ref: '#/components/responses/UriTooLong' }"),
+            "{path}"
+        );
+    }
+
+    // Exercise the HTTP parser. Router::oneshot would skip request-line parsing.
+    let (app, _) = build_test_app().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /api/v2/timeline/mac/{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "a".repeat(65_536)
+        );
+        connection.write_all(request.as_bytes()).await.unwrap();
+        let mut prefix = [0; 12];
+        connection.read_exact(&mut prefix).await.unwrap();
+        prefix
+    })
+    .await;
+    server.abort();
+    assert_eq!(&status.expect("HTTP response timed out"), b"HTTP/1.1 414");
+}
+
 #[test]
 fn test_openapi_timeline_guardrails() {
     let doc = openapi_text();

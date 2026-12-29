@@ -216,6 +216,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '414': { $ref: '#/components/responses/UriTooLong' }
         '500': { $ref: '#/components/responses/InternalError' }
     post:
       tags: [mappings]
@@ -1708,6 +1709,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '414': { $ref: '#/components/responses/UriTooLong' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v2/timeline/user/{user}:
@@ -1739,6 +1741,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '414': { $ref: '#/components/responses/UriTooLong' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v2/timeline/mac/{mac}:
@@ -1765,6 +1768,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '414': { $ref: '#/components/responses/UriTooLong' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v2/firewall/targets:
@@ -2462,6 +2466,7 @@ paths:
                 type: object
                 additionalProperties: true
         '404': { $ref: '#/components/responses/NotFound' }
+        '414': { $ref: '#/components/responses/UriTooLong' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   /health:
@@ -2652,6 +2657,11 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
+    UriTooLong:
+      description: >
+        The encoded request target (path and query string) exceeds the HTTP
+        server's URI length limit. The server rejects it before routing and
+        may return an empty body.
     InternalError:
       description: Internal server error
       content:
