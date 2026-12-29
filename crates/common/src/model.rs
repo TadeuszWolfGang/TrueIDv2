@@ -27,6 +27,29 @@ pub enum SourceType {
     VpnFortinet,
 }
 
+/// Manual observations have the same input contract at the web and engine boundaries.
+#[derive(Deserialize)]
+pub struct ManualEventRequest {
+    pub ip: String,
+    pub user: String,
+    pub mac: Option<String>,
+    pub confidence_score: Option<u8>,
+}
+
+impl ManualEventRequest {
+    /// Validate the observation and return its parsed address for ingestion.
+    pub fn validate(&self) -> Result<IpAddr, &'static str> {
+        let ip = self.ip.parse().map_err(|_| "invalid IP address")?;
+        if self.user.trim().is_empty() {
+            return Err("user must not be empty");
+        }
+        if self.confidence_score.is_some_and(|score| score > 100) {
+            return Err("confidence_score must be 0..100");
+        }
+        Ok(ip)
+    }
+}
+
 /// Single identity event coming from an ingestion source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityEvent {

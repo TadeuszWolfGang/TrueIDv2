@@ -149,9 +149,30 @@ jobs:
           # Match distroless nonroot (65532) without overriding the runtime image user.
           sudo chown -R 65532:65532 "${tmpdir}/data" "${tmpdir}/tls"
           {
-            printf 'JWT_SECRET=%s\n' "$(openssl rand -hex 32)"
             printf 'ENGINE_SERVICE_TOKEN=%s\n' "$(openssl rand -hex 32)"
             printf 'CONFIG_ENCRYPTION_KEY=%s\n' "$(openssl rand -hex 32)"
+          } > "${tmpdir}/shared.env"
+
+          # Only the engine may initialize and migrate a new database.
+          cid="$(docker run -d --network none \
+            -v "${tmpdir}/data:/app/data" \
+            --env-file "${tmpdir}/shared.env" \
+            -e RADIUS_SECRET="$(openssl rand -hex 32)" \
+            -e ADMIN_HTTP_BIND=127.0.0.1:9090 \
+            trueid-runtime:glibc236 /usr/local/bin/trueid-engine)"
+          for _ in $(seq 1 30); do
+            if docker exec "${cid}" /usr/local/bin/trueid-probe engine-ready 127.0.0.1:9090 >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "${cid}" /usr/local/bin/trueid-probe engine-ready 127.0.0.1:9090
+          docker stop --timeout 40 "${cid}"
+          docker rm "${cid}"
+          cid=""
+
+          {
+            printf 'JWT_SECRET=%s\n' "$(openssl rand -hex 32)"
             printf 'ARGON2_PEPPER=%s\n' "$(openssl rand -hex 32)"
             printf 'TRUEID_ADMIN_USER=ci-admin\n'
             printf 'TRUEID_ADMIN_PASS=Aa9!%s\n' "$(openssl rand -hex 16)"
@@ -161,7 +182,7 @@ jobs:
             -p 127.0.0.1::3000 \
             -v "${tmpdir}/data:/app/data" \
             -v "${tmpdir}/tls:/app/tls:ro" \
-            --env-file "${tmpdir}/web.env" \
+            --env-file "${tmpdir}/shared.env" --env-file "${tmpdir}/web.env" \
             -e TRUEID_DEV_MODE=false \
             -e DATABASE_URL=sqlite:///app/data/net-identity.db?mode=rwc \
             -e ENGINE_API_URL=http://127.0.0.1:8080 \
@@ -183,6 +204,8 @@ jobs:
             sleep 1
           done
           [ "${ready}" = "1" ]
+          # A healthy HTTPS endpoint alone does not prove database access.
+          docker logs "${cid}" 2>&1 | grep -F 'Database connected successfully'
           # Web-only TLS smoke test. No engine is running in this container.
           code="$(curl --silent --show-error --max-time 4 --cacert "${tmpdir}/ca.crt" \
             --output /dev/null --write-out '%{http_code}' "https://${endpoint}/ready")"

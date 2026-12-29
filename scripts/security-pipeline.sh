@@ -77,8 +77,10 @@ run_schemathesis_targeted() {
       --include-path /api/v2/timeline/mac/{mac} \
       --max-examples 25 \
       --report-junit-path "${REPORT_DIR}/schemathesis-junit.xml" \
-      2>&1 | tee "${output_path}"
-    grep -Eq 'Operations:[[:space:]]+5 selected /' "${output_path}"
+      2>&1 | tee "${output_path}" || return 1
+    # Called from an if condition, so set -e alone cannot propagate failure.
+    grep -Eq 'Operations:[[:space:]]+6 selected /' "${output_path}" || return 1
+    grep -Eq 'Tested:[[:space:]]+6([[:space:]]|$)' "${output_path}"
 }
 
 info "Dependency setup"

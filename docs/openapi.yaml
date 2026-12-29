@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: TrueID API
   description: Real-time Identity Correlation Engine
-  version: 0.8.0
+  version: 0.8.1
   license:
     name: Proprietary
 servers:
@@ -243,7 +243,22 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '413':
+          description: The JSON request body exceeded the size limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '415':
+          description: A JSON content type is required.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '500': { $ref: '#/components/responses/InternalError' }
+        '502':
+          description: The engine is unavailable or returned an unreadable response.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
 
   /api/v1/mappings/{ip}:
     delete:
@@ -2392,6 +2407,14 @@ paths:
           application/json:
             schema:
               type: object
+              properties:
+                role_mapping:
+                  type: string
+                  description: >
+                    A JSON string containing one flat object of unique, nonblank group names
+                    mapped to Admin, Operator or Viewer. No control characters in group names.
+                    Maximum size 65536 UTF-8 bytes. Use "{}" for no group mappings.
+                  example: '{"support":"Operator","auditors":"Viewer"}'
               additionalProperties: true
       responses:
         '200': { $ref: '#/components/responses/OkMessage' }
@@ -2677,6 +2700,7 @@ components:
     ErrorResponse:
       type: object
       properties:
+        error: { type: string }
         code: { type: string }
         message: { type: string }
         request_id: { type: string, nullable: true }
@@ -3189,10 +3213,14 @@ components:
       type: object
       required: [ip, user]
       properties:
-        ip: { type: string }
-        user: { type: string }
-        mac: { type: string, nullable: true }
-        confidence_score: { type: integer, minimum: 0, maximum: 100 }
+        ip:
+          type: string
+          anyOf:
+            - { format: ipv4 }
+            - { format: ipv6 }
+        user: { type: string, minLength: 1, pattern: '\S' }
+        mac: { type: [string, 'null'] }
+        confidence_score: { type: [integer, 'null'], minimum: 0, maximum: 100 }
     SearchSectionDeviceMapping:
       type: object
       properties:

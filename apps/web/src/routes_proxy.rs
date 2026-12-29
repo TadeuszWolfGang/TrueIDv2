@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::header::{HeaderValue, CONTENT_TYPE},
     http::StatusCode,
     response::IntoResponse,
@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 use tracing::warn;
+use trueid_common::model::ManualEventRequest;
 
 use crate::error::{self, ApiError};
 use crate::middleware::{self, OptionalAuthUser};
@@ -205,15 +206,36 @@ pub(crate) async fn proxy_put_sycope(
     .await
 }
 
-/// Proxies mapping create endpoint.
-///
-/// Parameters: `s` - shared app state, `body` - JSON payload.
-/// Returns: proxied create response.
+/// Validate request shape and values before crossing the engine boundary.
+/// Otherwise a plain-text JSON extractor rejection in the engine looks like
+/// an invalid upstream response to the JSON proxy.
 pub(crate) async fn proxy_post_mapping(
     State(s): State<AppState>,
-    Json(body): Json<serde_json::Value>,
-) -> Result<impl IntoResponse, StatusCode> {
-    proxy_to_engine(&s, reqwest::Method::POST, "/engine/mappings", Some(body)).await
+    body: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(body) = body.map_err(|rejection| {
+        let (status, message) = match rejection.status() {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected Content-Type application/json",
+            ),
+            StatusCode::PAYLOAD_TOO_LARGE => (StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
+            _ => (StatusCode::BAD_REQUEST, "invalid JSON body"),
+        };
+        ApiError::new(status, error::INVALID_INPUT, message)
+    })?;
+    let invalid =
+        |message: &str| ApiError::new(StatusCode::BAD_REQUEST, error::INVALID_INPUT, message);
+    // Serde also accepts positional arrays for structs. The public API requires an object.
+    if !body.is_object() {
+        return Err(invalid("expected a mapping object"));
+    }
+    let request = ManualEventRequest::deserialize(&body)
+        .map_err(|_| invalid("missing or invalid mapping fields"))?;
+    request.validate().map_err(invalid)?;
+    proxy_to_engine(&s, reqwest::Method::POST, "/engine/mappings", Some(body))
+        .await
+        .map_err(|status| ApiError::new(status, error::INTERNAL_ERROR, "engine request failed"))
 }
 
 /// Proxies mapping delete endpoint.
