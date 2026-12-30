@@ -519,13 +519,13 @@ planned names. It cannot confer hosted provenance.
 <!-- BEGIN checked inputs -->
 Baseline `v0.8.1` commit `a7126bb7d68a1e8c2a3561e4671e4551e98be664`, tree `e4de707ece09ed8ca9c2747e2c7f8d3aab5e9cbc`.
 
-Scoped changes excluding this page, 60 files. SHA-256 of the UTF-8 lines with LF below `7552c1d09c38c633c7063f48fa8ff7bd4024265fc4653c81ce9afb279c4bfb8f`.
+Scoped changes excluding this page, 60 files. SHA-256 of the UTF-8 lines with LF below `ff3b77c12239f2e992d39eb09e3dca2b85e6e92c4291f8e3df5fbe072c32d5ac`.
 
 ```text
 b48493469c00345f5442acc9e90015e2b8d534becdd76c2104b209dbc276a3b9  .gitattributes
-cf3f4343c9a795abcae01b70f27d0a4091ee1cfcb010db3a2ee971d8852375fd  .github/workflows/release.yml
+ec240667fbd12538f8976cd6cd2ec778bd38dfee186217f93f91c5d30f4b500d  .github/workflows/release.yml
 417cdc73579d68c8b0e3ecf45a1bd9c6b2dff93b371060cf8d899883ecbdb8e5  .github/workflows/security-scan.yml
-356b2f3c7fe8e85b20d40469de5b60b4a0e23d2d7377c0d38730d171fa58bf15  .github/workflows/windows-agent-smoke.yml
+ce9135bd32562221c01bfb845474355363936d959245822941b6b6595849add7  .github/workflows/windows-agent-smoke.yml
 55677dcb57700765efb08b211782ee68c5bab665c10a107403df9355dbd7ea37  CHANGELOG.md
 2e3b54add8bdbc7db1316640ae9d529b135b8a9dfbc879dbf0319cccb10f3607  CONTRIBUTING.md
 a758a378278728d4da8a46781d90188c524bfc16949b0a25209bd8f41941f611  Cargo.lock
