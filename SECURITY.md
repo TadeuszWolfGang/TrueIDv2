@@ -22,6 +22,29 @@ You must be signed in to GitHub to use this private reporting channel.
 - Affected version(s)
 - Any suggested fix or mitigation
 
+Use synthetic records. Do not send live identities, raw agent queues,
+private keys, tokens or passwords.
+
+### Release or signing incident
+
+For an unexpected signer, changed package, suspicious workflow or policy
+violation, stop using the affected download. Include the release URL, tag,
+variant, SHA-256, observation time in UTC and redacted verification output.
+The [Code signing policy](docs/CODE_SIGNING.md) states the expected unsigned
+status and verification steps. See the [Privacy policy](docs/PRIVACY.md)
+before sharing diagnostics or handling retained data.
+
+Maintainers should pause releases, restrict affected credentials, preserve
+evidence (source and run IDs, hashes, approvals and audit records), investigate
+the root cause and notify affected operators. Cooperate with the SignPath
+Foundation on complaints and any required withdrawal or revocation. For
+suspected violations involving an actual Foundation signature, also follow
+the [Foundation reporting procedure](https://signpath.org/terms.html#signpath-foundation-certificate-promises).
+Identify affected artifacts publicly once safe and publish fixes under a
+new version. Preserve the audit trail and never replace bytes under an
+existing tag. Use the [agent rollback procedure](docs/WINDOWS_AGENT.md#installation-and-rollback)
+only with a verified, unaffected version.
+
 ### Response timeline
 
 - **Acknowledgement**: within 48 hours

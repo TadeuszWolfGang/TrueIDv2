@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Isolated auth and RBAC tests
@@ -35,9 +35,10 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain and components
         run: rustup show active-toolchain
@@ -86,7 +87,7 @@ jobs:
           python3 scripts/check-csp-assets.py
 
       - name: Upload SAST artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: security-reports-sast
@@ -96,10 +97,12 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup show active-toolchain
 
       - name: Install audit tools
         id: install-audit-tools
@@ -119,10 +122,12 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Install container scan dependencies
         run: |
@@ -166,7 +171,9 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install DAST dependencies
         run: |
@@ -180,13 +187,6 @@ jobs:
           docker pull projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb
 
       - name: Generate ephemeral runtime secrets
-        env:
-          JWT_SECRET_INPUT: ${{ secrets.JWT_SECRET }}
-          ENGINE_SERVICE_TOKEN_INPUT: ${{ secrets.ENGINE_SERVICE_TOKEN }}
-          CONFIG_ENCRYPTION_KEY_INPUT: ${{ secrets.CONFIG_ENCRYPTION_KEY }}
-          RADIUS_SECRET_INPUT: ${{ secrets.RADIUS_SECRET }}
-          TRUEID_ADMIN_PASS_INPUT: ${{ secrets.TRUEID_ADMIN_PASS }}
-          METRICS_TOKEN_INPUT: ${{ secrets.METRICS_TOKEN }}
         run: |
           gen_hex_secret() {
             openssl rand -hex 32
@@ -196,19 +196,12 @@ jobs:
             python3 -c 'import secrets; alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#%^&*_-+="; print("".join(secrets.choice(alphabet) for _ in range(24)))'
           }
 
-          jwt_secret="${JWT_SECRET_INPUT:-}"
-          engine_service_token="${ENGINE_SERVICE_TOKEN_INPUT:-}"
-          config_encryption_key="${CONFIG_ENCRYPTION_KEY_INPUT:-}"
-          radius_secret="${RADIUS_SECRET_INPUT:-}"
-          trueid_admin_pass="${TRUEID_ADMIN_PASS_INPUT:-}"
-          metrics_token="${METRICS_TOKEN_INPUT:-}"
-
-          [ -n "$jwt_secret" ] || jwt_secret="$(gen_hex_secret)"
-          [ -n "$engine_service_token" ] || engine_service_token="$(gen_hex_secret)"
-          [ -n "$config_encryption_key" ] || config_encryption_key="$(gen_hex_secret)"
-          [ -n "$radius_secret" ] || radius_secret="$(gen_hex_secret)"
-          [ -n "$trueid_admin_pass" ] || trueid_admin_pass="$(gen_password)"
-          [ -n "$metrics_token" ] || metrics_token="$(gen_hex_secret)"
+          jwt_secret="$(gen_hex_secret)"
+          engine_service_token="$(gen_hex_secret)"
+          config_encryption_key="$(gen_hex_secret)"
+          radius_secret="$(gen_hex_secret)"
+          trueid_admin_pass="$(gen_password)"
+          metrics_token="$(gen_hex_secret)"
 
           for secret_value in \
             "$jwt_secret" \
@@ -490,7 +483,7 @@ jobs:
           grep -Eq 'Tested:[[:space:]]+6([[:space:]]|$)' security-reports/schemathesis.txt
 
       - name: Upload security artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: security-reports

@@ -1,0 +1,36 @@
+# TrueID v@VERSION@ · Linux @ARCH@ with systemd
+
+The server, dashboard, CLI, migrations, service units and maintenance tools are ready to install on a single Linux host. The commands below target Debian 13. No Rust toolchain or Docker is required.
+
+## New installation
+
+Check the archive against the published SHA256SUMS. In a private terminal, change into the extracted `trueid-systemd` directory. As root on Debian, run the following commands.
+
+```sh
+sha256sum -c SHA256SUMS
+(cd runtime && sha256sum -c SHA256SUMS)
+apt-get update
+apt-get install -y sqlite3 openssl gzip curl
+./install.sh
+/opt/trueid/current/scripts/generate-secrets.sh
+```
+
+Copy the generated values into the matching fields in `/opt/trueid/.env`. Keep the existing settings and root-only file permissions. Set `RADIUS_SECRET` to match the sending device. Protect the configuration encryption key with your backups. Restrict access to the configured collection ports.
+
+```sh
+systemctl start trueid-check.service
+systemctl enable --now trueid-engine.service trueid-web.service trueid-backup.timer
+curl -fsS http://127.0.0.1:3000/ready
+```
+
+Open http://127.0.0.1:3000 locally. Sign in as `admin` with the generated password, change it and remove the bootstrap password from the environment file. Set up HTTPS before remote use.
+
+## Existing installations
+
+Follow the [upgrade procedure](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/DEPLOYMENT.md#update-an-existing-installation) first. Take and verify a backup, keep the existing keys, stop ingestion and upgrade the engine and web service together. Start the engine before web and upgrade Windows agents last. Never replace keys by running the first-install generator during an upgrade.
+
+[Deployment](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/DEPLOYMENT.md#systemd-installation) · [Recovery](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/HA.md) · [Source](https://github.com/TadeuszWolfGang/TrueIDv2/tree/v@VERSION@)
+
+### Before upgrading OIDC installations to @VERSION@
+
+Check your role mapping before the upgrade and keep a working local administrator account. Use a single JSON object with unique nonblank group names and role values of Admin, Operator or Viewer. The limit is 65,536 UTF-8 bytes. Use `{}` when no groups are mapped. Invalid mappings with a configured role claim block OIDC login until corrected.

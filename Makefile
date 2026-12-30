@@ -111,3 +111,8 @@ endif
 clean: ## Remove database and temp files
 	rm -f net-identity.db net-identity.db-shm net-identity.db-wal
 	@echo "Database removed. Run 'make setup' to recreate."
+
+RELEASE_PYTHON ?= python3
+.PHONY: release-rehearsal
+release-rehearsal: ## Run offline release tests and display the coordinated inventory (Python 3.11+)
+	$(RELEASE_PYTHON) -IB scripts/release/rehearse.py

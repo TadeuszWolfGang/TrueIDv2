@@ -60,7 +60,20 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Install => service::install(&cli.config)?,
+        Commands::Install => {
+            // Write directly to stderr so unattended installs and filtered logging
+            // still display the notice before any Service Control Manager change.
+            eprintln!(
+                "WARNING: administrator privileges required. Registers TrueIDAgent with automatic \
+                 startup as LocalSystem. When started it collects configured AD/DHCP observations \
+                 and sends them via mTLS to the configured engine. Protect the executable, \
+                 credentials, config ({}) and queue ({} unless agent.queue_path is set). \
+                 Stop the service before uninstall. Files, keys and queued events are retained.",
+                cli.config.display(),
+                cli.config.with_extension("queue.sqlite3").display()
+            );
+            service::install(&cli.config)?;
+        }
         Commands::Uninstall => service::uninstall()?,
         Commands::Service => service::run(&cli.config)?,
         Commands::Run { dry_run } => run_agent(&cli.config, dry_run).await?,

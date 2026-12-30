@@ -1,0 +1,478 @@
+name: coordinated-release
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Explicit unsigned release, no signing fallback
+        required: true
+        default: refuse
+        options: [refuse, unsigned]
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  RELEASE_MODE: ${{ inputs.mode }}
+  GH_PROMPT_DISABLED: '1'
+  GH_NO_UPDATE_NOTIFIER: '1'
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Reject any other event, repository, mode, ref or attempt
+        env:
+          ACCEPT: ${{ github.repository == 'TadeuszWolfGang/TrueIDv2' && github.ref_type == 'tag' && github.ref_protected && inputs.mode == 'unsigned' && github.run_attempt == 1 && github.event_name == 'workflow_dispatch' }}
+        run: test "$ACCEPT" = true
+
+  gate:
+    needs: dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      security-events: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - run: bash scripts/release/pin-gh.sh
+      - run: python3 -IB scripts/release/rehearse.py
+      - run: python3 -IB scripts/release/release.py gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  msvc:
+    needs: gate
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.12'
+      - name: Build once, inspect and exercise the msvc executable
+        shell: pwsh
+        run: |
+          ./scripts/windows/build_agent.ps1 -Variant msvc -Output "$env:RUNNER_TEMP/agent input" -Mode unsigned
+      - name: Package, verify and run the extracted executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $build = "$env:RUNNER_TEMP/agent input"
+          $out = "$env:RUNNER_TEMP/distribution"
+          $extract = "$env:RUNNER_TEMP/extracted agent"
+          $m = Get-Content -Raw "$build/build.json" | ConvertFrom-Json
+          python -IB scripts/release/windows.py package --variant msvc --measurement "$build/build.json" --exe "$build/net-identity-agent.exe" --out "$out"
+          python -IB scripts/release/windows.py verify --variant msvc --directory "$out" --pending --extract "$extract"
+          ./scripts/windows/test_agent.ps1 -Executable "$extract/net-identity-agent.exe" -Version $m.version -Sha256 $m.binary_sha256 -Report "$env:RUNNER_TEMP/extracted-smoke.json" -Lifecycle
+          python -IB scripts/release/windows.py seal --variant msvc --directory "$out" --report "$env:RUNNER_TEMP/extracted-smoke.json"
+          if (git status --porcelain --untracked-files=all) { throw 'Source drift' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: msvc-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/distribution/*
+          archive: true
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0
+
+  mingw:
+    needs: gate
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.12'
+      - name: Build once, inspect and exercise the mingw executable
+        shell: pwsh
+        run: |
+          ./scripts/windows/build_agent.ps1 -Variant mingw -Output "$env:RUNNER_TEMP/agent input" -Mode unsigned
+      - name: Package, verify and run the extracted executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $build = "$env:RUNNER_TEMP/agent input"
+          $out = "$env:RUNNER_TEMP/distribution"
+          $extract = "$env:RUNNER_TEMP/extracted agent"
+          $m = Get-Content -Raw "$build/build.json" | ConvertFrom-Json
+          python -IB scripts/release/windows.py package --variant mingw --measurement "$build/build.json" --exe "$build/net-identity-agent.exe" --out "$out"
+          python -IB scripts/release/windows.py verify --variant mingw --directory "$out" --pending --extract "$extract"
+          ./scripts/windows/test_agent.ps1 -Executable "$extract/net-identity-agent.exe" -Version $m.version -Sha256 $m.binary_sha256 -Report "$env:RUNNER_TEMP/extracted-smoke.json" -Lifecycle
+          python -IB scripts/release/windows.py seal --variant mingw --directory "$out" --report "$env:RUNNER_TEMP/extracted-smoke.json"
+          if (git status --porcelain --untracked-files=all) { throw 'Source drift' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: mingw-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/distribution/*
+          archive: true
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0
+
+  amd64:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver: docker-container
+          use: true
+          cache-binary: false
+      - name: Build and verify amd64
+        run: python3 -IB scripts/release/platforms.py amd64 "$RUNNER_TEMP/distribution"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: amd64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/distribution/*
+          archive: true
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0
+
+  arm64:
+    needs: gate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver: docker-container
+          use: true
+          cache-binary: false
+      - name: Build and verify arm64
+        run: python3 -IB scripts/release/platforms.py arm64 "$RUNNER_TEMP/distribution"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/distribution/*
+          archive: true
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0
+
+  sycope:
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11.14'
+      - name: Build and verify sycope
+        run: python3 -IB scripts/release/platforms.py sycope "$RUNNER_TEMP/distribution"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: sycope-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/distribution/*
+          archive: true
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0
+
+  proof-msvc:
+    needs: msvc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      security-events: read
+      id-token: write
+      attestations: write
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - run: bash scripts/release/pin-gh.sh
+      - name: Check exact artifact and receipt
+        run: python3 -IB scripts/release/release.py attest --variant msvc
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACTS: >-
+            {"msvc":{"id":"${{ needs.msvc.outputs.id }}","digest":"${{ needs.msvc.outputs.digest }}"}}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: exe
+        with:
+          subject-path: ${{ runner.temp }}/release/extracted/net-identity-agent.exe
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: zip
+        with:
+          subject-path: ${{ runner.temp }}/release/msvc/*.zip
+          create-storage-record: false
+      - name: Preserve both verified subjects' bundles
+        env:
+          EXE_BUNDLE: ${{ steps.exe.outputs.bundle-path }}
+          ZIP_BUNDLE: ${{ steps.zip.outputs.bundle-path }}
+        run: |
+          mkdir "$RUNNER_TEMP/proofs"
+          cp "$EXE_BUNDLE" "$RUNNER_TEMP/proofs/exe.json"
+          cp "$ZIP_BUNDLE" "$RUNNER_TEMP/proofs/zip.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: proof-msvc-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proofs/*
+          archive: true
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0
+
+  proof-mingw:
+    needs: mingw
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      security-events: read
+      id-token: write
+      attestations: write
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - run: bash scripts/release/pin-gh.sh
+      - name: Check exact artifact and receipt
+        run: python3 -IB scripts/release/release.py attest --variant mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACTS: >-
+            {"mingw":{"id":"${{ needs.mingw.outputs.id }}","digest":"${{ needs.mingw.outputs.digest }}"}}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: exe
+        with:
+          subject-path: ${{ runner.temp }}/release/extracted/net-identity-agent.exe
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: zip
+        with:
+          subject-path: ${{ runner.temp }}/release/mingw/*.zip
+          create-storage-record: false
+      - name: Preserve both verified subjects' bundles
+        env:
+          EXE_BUNDLE: ${{ steps.exe.outputs.bundle-path }}
+          ZIP_BUNDLE: ${{ steps.zip.outputs.bundle-path }}
+        run: |
+          mkdir "$RUNNER_TEMP/proofs"
+          cp "$EXE_BUNDLE" "$RUNNER_TEMP/proofs/exe.json"
+          cp "$ZIP_BUNDLE" "$RUNNER_TEMP/proofs/zip.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: proof-mingw-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proofs/*
+          archive: true
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0
+
+  assemble:
+    needs: [msvc, mingw, amd64, arm64, sycope, proof-msvc, proof-mingw]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      security-events: read
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - run: bash scripts/release/pin-gh.sh
+      - name: Reconcile exact inputs, verify each bundle and seal all deliverables
+        run: python3 -IB scripts/release/release.py assemble
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACTS: >-
+            {"msvc":{"id":"${{ needs.msvc.outputs.id }}","digest":"${{ needs.msvc.outputs.digest }}"},
+             "mingw":{"id":"${{ needs.mingw.outputs.id }}","digest":"${{ needs.mingw.outputs.digest }}"},
+             "amd64":{"id":"${{ needs.amd64.outputs.id }}","digest":"${{ needs.amd64.outputs.digest }}"},
+             "arm64":{"id":"${{ needs.arm64.outputs.id }}","digest":"${{ needs.arm64.outputs.digest }}"},
+             "sycope":{"id":"${{ needs.sycope.outputs.id }}","digest":"${{ needs.sycope.outputs.digest }}"},
+             "proof-msvc":{"id":"${{ needs.proof-msvc.outputs.id }}","digest":"${{ needs.proof-msvc.outputs.digest }}"},
+             "proof-mingw":{"id":"${{ needs.proof-mingw.outputs.id }}","digest":"${{ needs.proof-mingw.outputs.digest }}"}}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: final-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/final/*
+          archive: true
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0
+
+  stage:
+    needs: [assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: trueid-stage
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+      pull-requests: read
+      security-events: read
+    outputs:
+      rid: ${{ steps.operation.outputs.rid }}
+      ids: ${{ steps.operation.outputs.ids }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - run: bash scripts/release/pin-gh.sh
+      - id: operation
+        run: python3 -IB scripts/release/release.py stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACTS: >-
+            {"final":{"id":"${{ needs.assemble.outputs.id }}","digest":"${{ needs.assemble.outputs.digest }}"}}
+
+  publish:
+    needs: [assemble, stage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: trueid-publish
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+      pull-requests: read
+      security-events: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - run: bash scripts/release/pin-gh.sh
+      - id: operation
+        run: python3 -IB scripts/release/release.py publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.stage.outputs.rid }}
+          ASSET_IDS: ${{ needs.stage.outputs.ids }}
+          ARTIFACTS: >-
+            {"final":{"id":"${{ needs.assemble.outputs.id }}","digest":"${{ needs.assemble.outputs.digest }}"}}
+
+  observe:
+    needs: [assemble, stage, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      attestations: read
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      security-events: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - run: bash scripts/release/pin-gh.sh
+      - id: operation
+        run: python3 -IB scripts/release/release.py observe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.stage.outputs.rid }}
+          ASSET_IDS: ${{ needs.stage.outputs.ids }}
+          ARTIFACTS: >-
+            {"final":{"id":"${{ needs.assemble.outputs.id }}","digest":"${{ needs.assemble.outputs.digest }}"}}

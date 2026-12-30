@@ -1,6 +1,6 @@
 # TrueID
 
-[![CI](../../actions/workflows/glibc-compat.yml/badge.svg)](../../actions/workflows/glibc-compat.yml)
+[![CI](https://github.com/TadeuszWolfGang/TrueIDv2/actions/workflows/glibc-compat.yml/badge.svg)](https://github.com/TadeuszWolfGang/TrueIDv2/actions/workflows/glibc-compat.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.95.0-orange.svg)](https://rustup.rs)
 
@@ -11,11 +11,26 @@ TrueID is not an eKYC or identity-verification product and is unrelated to truei
 
 A sourced comparison of TrueID with RadiUID and with Cisco ISE, limited to IP-to-user mapping, is in [Comparison: TrueID, RadiUID, and Cisco ISE](docs/COMPARISON.md).
 
+## Downloads
+
+[GitHub Releases](https://github.com/TadeuszWolfGang/TrueIDv2/releases) carries
+the Linux packages, Sycope example connector and two alternative x64 Windows
+agent ZIPs (MSVC and MinGW). Select **one** agent per host. The agent reads
+selected AD or DHCP records and sends them to your engine over mutual TLS.
+Review the [Privacy policy](docs/PRIVACY.md) and
+[Windows setup and removal guide](docs/WINDOWS_AGENT.md#installation-and-rollback)
+before deployment.
+
+**Windows builds are unsigned.** See the [Code signing policy](docs/CODE_SIGNING.md)
+for verification steps and the planned SignPath Foundation scope. Report
+suspected tampering through the [security policy](SECURITY.md).
+
 ## Requirements
 
 - Rust 1.95.0 (pinned by `rust-toolchain.toml`) — or skip local installs entirely and use the Dev Container below
 - Docker + Docker Compose (recommended for deployment)
-- macOS / Linux (Windows via WSL2)
+- macOS / Linux (Windows via WSL2 for the development environment)
+- Native Windows x64 for the Windows agent and its service tests
 
 ## Dev Container (recommended)
 
@@ -46,7 +61,7 @@ use the Compose instructions below. To run from a source checkout with Cargo,
 start in a private terminal and use the following steps.
 
 ```bash
-git clone <repo-url> && cd TrueID
+git clone https://github.com/TadeuszWolfGang/TrueIDv2.git && cd TrueIDv2
 
 # 1. Setup (first time only)
 make setup

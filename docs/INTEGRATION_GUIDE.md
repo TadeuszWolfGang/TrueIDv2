@@ -1,6 +1,6 @@
 # TrueID Integration Guide
 
-> **Note:** Configuration examples are based on source code analysis and vendor documentation. Always verify ports, paths, field names, and Event IDs against your actual infrastructure before deploying. If you find errors or missing steps, please [open an issue](../../issues) or submit a PR.
+> **Note:** Configuration examples are based on source code analysis and vendor documentation. Always verify ports, paths, field names, and Event IDs against your actual infrastructure before deploying. For documentation errors or support, [open an issue](https://github.com/TadeuszWolfGang/TrueIDv2/issues) or submit a PR. Redact personal data and secrets. Report security issues [privately](../SECURITY.md).
 
 Step-by-step configuration of upstream data sources — Active Directory, RADIUS and DHCP — to forward identity events to the TrueID engine.
 
@@ -143,20 +143,30 @@ against the engine's history and active mappings.
 
 ### 3.3 Build the Agent
 
-The agent is part of the TrueID monorepo. Build it with:
+For prebuilt packages, choose one x64 variant from
+[GitHub Releases](https://github.com/TadeuszWolfGang/TrueIDv2/releases).
+Follow the [Code signing policy](CODE_SIGNING.md) to compare the ZIP
+and extracted EXE hashes and verify provenance before execution. Expect
+`NotSigned` for unsigned 0.8.2. Review [runtime requirements and rollback](WINDOWS_AGENT.md#installation-and-rollback)
+and the [Privacy policy](PRIVACY.md) before deployment.
 
-```bash
-# From the TrueID project root
-cargo build --release -p net-identity-agent
+For a local development build use the pinned Rust toolchain from the
+project root. On Windows, prepare an x64 MSVC developer shell with the
+Windows SDK (`rc.exe`) or a MinGW-w64 environment with GCC and `windres.exe`.
+Install the corresponding Rust target, CMake and NASM. Build each variant
+in its matching environment. These commands do not produce release evidence.
+
+```powershell
+# MSVC
+cargo build --locked --release -p net-identity-agent --target x86_64-pc-windows-msvc
+
+# MinGW
+cargo build --locked --release -p net-identity-agent --target x86_64-pc-windows-gnu
 ```
 
-The resulting binary is at `target/release/net-identity-agent.exe` (Windows) or `target/release/net-identity-agent` (cross-compile target).
-
-> **Cross-compilation for Windows** (from a Linux build host):
-> ```bash
-> rustup target add x86_64-pc-windows-gnu
-> cargo build --release -p net-identity-agent --target x86_64-pc-windows-gnu
-> ```
+The default output is `target\<target>\release\net-identity-agent.exe`.
+A Linux cross-build also needs the target C toolchain and resource compiler.
+Run native Windows tests before distribution.
 
 ### 3.4 Generate TLS Certificates
 
@@ -341,10 +351,20 @@ messages with valid IPs are history-only.
 
 ### 3.9 Test in Dry-Run Mode
 
-Check configuration loading locally on the Windows host.
+Check the extracted executable and configuration locally on the Windows host.
+The checks below are for unsigned 0.8.2 only. Compare the hash with trusted
+release evidence before proceeding to dry run.
 
 ```powershell
 cd C:\TrueID
+Get-FileHash .\net-identity-agent.exe -Algorithm SHA256
+if ((Get-AuthenticodeSignature .\net-identity-agent.exe).Status -ne 'NotSigned') {
+  throw 'Unexpected signature state for this unsigned build'
+}
+```
+
+```powershell
+.\net-identity-agent.exe --version
 .\net-identity-agent.exe -c config.toml run --dry-run
 ```
 
@@ -366,11 +386,22 @@ The heartbeat alone does not establish that either source is delivering events.
 
 ### 3.11 Install as a Windows Service
 
-For production, register the agent as an auto-starting Windows Service:
+**Before installation**, confirm the operator authorizes an automatic
+**LocalSystem** service and collection according to the [Privacy policy](PRIVACY.md).
+The command requires administrator privileges. It registers the current EXE
+and supplied configuration path. At startup the service reads configured
+AD or DHCP observations and sends them over mTLS. Protect `C:\TrueID`,
+`config.toml`, certificates, private keys and `config.queue.sqlite3` (or
+`[agent].queue_path`) from unauthorized access. Use absolute paths.
+Do not install over an existing service. Stop the foreground test first.
 
 ```powershell
-# Install (registers "TrueIDAgent" service with AutoStart)
+Set-Location -LiteralPath 'C:\TrueID' -ErrorAction Stop
+if (Get-CimInstance Win32_Service -Filter "Name='TrueIDAgent'" -ErrorAction Stop) {
+  throw 'Existing service. Verify ownership and use the upgrade procedure.'
+}
 .\net-identity-agent.exe -c C:\TrueID\config.toml install
+if ($LASTEXITCODE -ne 0) { throw 'Registration failed' }
 
 # Start the service
 Start-Service TrueIDAgent
@@ -391,7 +422,9 @@ The SCM entry point is a lightweight wrapper. It starts a child `run` process wi
 same config and keeps the Windows Service state in sync. Seeing two
 `net-identity-agent.exe` processes on the host is expected in service mode.
 
-**Manage the service:**
+**Manage the service** using individual commands as needed. Check the service
+path and ownership before acting. Stop and uninstall retain the configuration,
+queue and keys. See [cleanup and rollback](WINDOWS_AGENT.md#installation-and-rollback).
 
 ```powershell
 # Stop
@@ -404,7 +437,7 @@ Restart-Service TrueIDAgent
 Get-Service TrueIDAgent | Format-List *
 
 # Uninstall (remove the service)
-Stop-Service TrueIDAgent
+Stop-Service TrueIDAgent -ErrorAction Stop
 .\net-identity-agent.exe -c C:\TrueID\config.toml uninstall
 ```
 
@@ -419,13 +452,16 @@ Get-NetTCPConnection -State Established |
   Select-Object LocalAddress, LocalPort, RemoteAddress, RemotePort, OwningProcess
 ```
 
-For repeatable verification on Windows hosts, use the repository helper:
+For repeatable verification, review the helper and run it under your
+organization's script policy. The examples start at the repository root.
+When using the Windows ZIP, run `.\verify_trueid_agent.ps1` from its extracted
+directory. A restart interrupts collection. Schedule it separately.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\verify_trueid_agent.ps1
+powershell -NoProfile -File .\scripts\windows\verify_trueid_agent.ps1
 
 # Optional restart smoke:
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\verify_trueid_agent.ps1 -RestartService
+powershell -NoProfile -File .\scripts\windows\verify_trueid_agent.ps1 -RestartService
 ```
 
 Example service view
