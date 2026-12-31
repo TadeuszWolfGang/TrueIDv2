@@ -1,12 +1,57 @@
 # TrueID v0.8.2 · Windows release evidence
 
-**PARTIAL · unsigned · local working copy · 2026-12-29 to 2026-12-30 UTC**
+**PARTIAL · v0.8.2 Unreleased · unsigned · 2026-12-31 UTC**
 
-A public reviewer cannot yet follow both downloads back to this source.
-The project has an unsigned release path under local review. There is no
-v0.8.2 commit, tag, remote run, live attestation, draft, release, signing
-request or application from this work. Do not submit the paragraph below
-until the open questions have been resolved and the public evidence checked.
+### Public starting revision and local remediation
+
+[PR #102](https://github.com/TadeuszWolfGang/TrueIDv2/pull/102) was open for review
+on 2026-12-31 UTC. Its [starting head](https://github.com/TadeuszWolfGang/TrueIDv2/commit/48b0aa5aa033d0e14f767502df330d997c9b293b)
+had tree `9a0df6fe01574df8becc73acc37647d7fe5e4135`. The 2026-12-30
+[Windows pull-request run](https://github.com/TadeuszWolfGang/TrueIDv2/actions/runs/52854382050)
+tested synthetic merge `455f08666025e7791c7770dca69ff5aa84093294`
+on attempt 1 with the same tree. Its parents were the v0.8.1 main tip below
+and that public head. Main did not advance. All nine workflows, fourteen
+Actions jobs and the separate CodeQL check succeeded for that revision.
+Two conditional private-report steps were skipped.
+
+The original validation record reports 46 active tests per toolchain,
+unsigned builds, extracted CLI tests and disposable stopped-service registration
+and removal. It establishes neither a live service start nor graceful shutdown.
+The following historical SHA-256 values identify temporary JSON evidence only.
+Availability after retention is unknown.
+
+| Job | Validation artifact ID | Evidence archive SHA-256 |
+|---|---|---|
+| [MSVC](https://github.com/TadeuszWolfGang/TrueIDv2/actions/runs/52854382050/job/163619761792) | 18282764842 | `ed345d0c98a10b8665c473ffaaaa5591d8b02d49be2ecdee3d36539ad4926af7` |
+| [MinGW](https://github.com/TadeuszWolfGang/TrueIDv2/actions/runs/52854382050/job/163619762295) | 18283971163 | `990d81788ad12b2f3f541629e94a8bc05af8472e7e09b59cf466a12558921597` |
+
+The working changes below have no hosted result. Their file manifest excludes
+this page. They add range and reviewer checks, non-publishing validation, Linux
+notices, clearer Sycope instructions and explicit server PTR consent. Separate
+read-only verification requires the original publication and trusted staging
+record. A new PR head, resulting main push and final protected tag each need
+their own evidence. No release hashes or SignPath approval are claimed.
+
+On 2026-12-31 UTC the offline release tests used synthetic API responses,
+PE files, attestation claims and runner evidence. Isolated Linux packaging exercised
+ARM64 locally and AMD64 by cross-compilation and emulation. Both Docker
+and systemd outputs were extracted and checked. Each inventory distinguished
+274 production and 45 build-only registry components and excluded test-only
+dependencies. Synthetic Sycope acceptance passed all 70 cases. No appliance,
+Windows collecting service or publication workflow ran in this verification.
+
+The local resolver test used synthetic loopback UDP with no forwarding. Each
+case completed a forward lookup. The explicit opt-in produced one PTR query.
+Fresh, legacy, false, empty, invalid and unreadable values produced zero.
+Restarting with the same database after opt-out also produced zero.
+See the [privacy settings](../../PRIVACY.md#automatic-reverse-dns) before starting
+or upgrading. The operator must assess upstream DNS forwarding.
+
+### Historical pre-commit observations, 2026-12-29 to 2026-12-30 UTC
+
+The local results, diagnostic hashes, original test counts and implementation
+assessments below describe the earlier pre-commit work unless explicitly dated
+otherwise. Neither those builds nor the PR run establish release provenance.
 
 | Area | Finding | Limit of the evidence |
 |---|---|---|
@@ -23,28 +68,21 @@ until the open questions have been resolved and the public evidence checked.
 
 **DRAFT — NOT FOR SUBMISSION**
 
-TrueID is an open source network identity project that helps operators connect IP addresses to users and devices. We seek signing only for the Windows x64 agent executable built from our Rust source with MSVC and MinGW. The agent reads selected Active Directory and DHCP events and sends observations over mutual TLS to the engine configured by the operator. Our draft privacy policy explains local storage, replay, retention and server integrations. The public repository and release history document development and previous unsigned Windows downloads. We have prepared a GitHub Actions workflow to check reviewed source, test each executable, inspect its metadata, package it with notices and verify separate provenance attestations for each executable and ZIP. In a disposable Windows Server environment, both unsigned executables passed local tests before and after ZIP extraction, including service registration and removal. We also checked both dependency inventories. Hosted verification and publication of this release remain pending. Our proposed policy requires human approval for each signing request. SignPath onboarding has not been established and these builds remain unsigned.
+TrueID is an open source network identity project that helps operators connect IP addresses to users and devices. We seek signing only for the Windows x64 agent executable built from our Rust source with MSVC and MinGW. The agent reads selected Active Directory and DHCP events and sends observations over mutual TLS to the engine configured by the operator. Our draft privacy policy explains local storage, replay, retention and server integrations. The public repository and release history document development and previous unsigned Windows downloads. We have prepared a GitHub Actions workflow to check reviewed source, test each executable, inspect its metadata, package it with notices and verify separate provenance attestations for each executable and ZIP. In a disposable Windows Server environment, both unsigned executables passed local tests before and after ZIP extraction, including service registration and removal. We also checked both dependency inventories. A prior PR revision also passed hosted Windows validation. Verification of the final source and publication remain pending. Our proposed policy requires human approval for each signing request. SignPath onboarding has not been established and these builds remain unsigned.
 
 Reviewer links available now are the [repository](https://github.com/TadeuszWolfGang/TrueIDv2),
 [previous source](https://github.com/TadeuszWolfGang/TrueIDv2/tree/a7126bb7d68a1e8c2a3561e4671e4551e98be664)
 and [previous distribution page](https://github.com/TadeuszWolfGang/TrueIDv2/releases/tag/v0.8.1).
 Read the local [privacy policy](../../PRIVACY.md), [Code signing policy](../../CODE_SIGNING.md)
-and [operator and verification instructions](../PROCEDURE.md). These changes have no
+and [operator and verification instructions](../PROCEDURE.md). The local remediation has no
 public permalink. See form-ready fields for the proposed public links.
 
 ## Baseline and scope
 
-Read-only discovery identified one public repository, `TadeuszWolfGang/TrueIDv2`,
-GitHub ID 1152658244, owner type User. `public` names the intended remote.
-The default remote points elsewhere. No release operation uses the latter.
-Local main, the observed public main and tag v0.8.1 agreed on
-`a7126bb7d68a1e8c2a3561e4671e4551e98be664`. Public metadata and authenticated
-settings were checked separately. No conflicting v0.8.2 release, tag, PR or
-publisher was found. Three unrelated dependency PRs were left alone. Local
-candidate branch `codex/release-0.8.2` starts at that base. No tracked changes
-were pending there before this work. Previous audit work and the unrelated
-untracked progress file were preserved. The scoped list at the end identifies
-the changed candidate. The base SHA alone does not identify it.
+The common release base is the public v0.8.1 commit
+`a7126bb7d68a1e8c2a3561e4671e4551e98be664`. The historical checks below
+predate the public PR. The input manifest at the end covers the cumulative
+local candidate against this base.
 
 The [historical run](https://github.com/TadeuszWolfGang/TrueIDv2/actions/runs/52547621874)
 ran the [earlier smoke workflow](https://github.com/TadeuszWolfGang/TrueIDv2/blob/a7126bb7d68a1e8c2a3561e4671e4551e98be664/.github/workflows/windows-agent-smoke.yml).
@@ -59,7 +97,7 @@ observed main push workflows reported success on the baseline. The v0.8.2
 tag and public release endpoints both returned 404. A final anonymous
 recheck on 2026-12-30 at 00:56 UTC reconfirmed all of these results.
 
-## Provenance record
+## Historical pre-commit provenance record
 
 The common intended tag is `v0.8.2`. Every local result below is a temporary
 measurement. The release commit, tree and immutable workflow permalink are
@@ -70,8 +108,8 @@ host `x86_64-pc-windows-msvc`. The lockfile SHA-256 is
 
 | Variant and intended tag | Reviewed commit, tree and workflow | Run, job, attempt and transport | Host, target and actual test | EXE and ZIP, bytes and SHA-256 | PE, dependencies, SBOM, notices and signature | Attestation, release asset ID, digest and equality |
 |---|---|---|---|---|---|---|
-| MSVC v0.8.2 | All pending, base above only | No run, job URL, attempt URL, immutable ID or wrapper SHA | Local emulated Windows Server build 26100, Rust 1.95.0, target `x86_64-pc-windows-msvc`. Native build passed | `net-identity-agent.exe` 8,586,240 bytes, `e61a83a5239a61c9b0ebc91d5ce96a940c64258cf2af438f8156d4ce591e51a9`. Diagnostic `trueid-0.8.2-agent-windows-x64-msvc.zip` 10,837,994 bytes, `383f1e7460a8d450f3c989f535e0a78945fe05f1100df9c40bd6b37dc6c05957`. No release seal | x64 PE32+, 0.8.2.0, 20 direct imports, 17 modules observed, Windows `NotSigned`. Source inventory M below | CLI lookups for the local EXE and ZIP returned HTTP 404. No verified subject, draft or public ID or digest. Equality NOT RUN |
-| MinGW v0.8.2 | All pending, base above only | No run, job URL, attempt URL, immutable ID or wrapper SHA | Linux ARM64 to `x86_64-pc-windows-gnu`. Local Windows Server checked the exact GNU file | `net-identity-agent.exe` 16,425,615 bytes, `20e14c41c42fd05cd7d7630c7be861f46dfd51d41f97209330df17befe2a6f55`. Diagnostic `trueid-0.8.2-agent-windows-x64-mingw.zip` 18,692,576 bytes, `e0619f6d306407d04e4dccdac589be4f3dff0e34d454a4f153c7e77d4e8d8850`. No release seal | x64 PE32+, 0.8.2.0, 12 direct imports, 17 modules observed, Windows `NotSigned`. Source inventory G below | CLI lookups for the local EXE and ZIP returned HTTP 404. No verified subject, draft or public ID or digest. Equality NOT RUN |
+| MSVC v0.8.2 | Pre-commit measurement | No release run or distribution wrapper | Local emulated Windows Server build 26100, Rust 1.95.0, target `x86_64-pc-windows-msvc`. Native build passed | `net-identity-agent.exe` 8,586,240 bytes, `e61a83a5239a61c9b0ebc91d5ce96a940c64258cf2af438f8156d4ce591e51a9`. Diagnostic `trueid-0.8.2-agent-windows-x64-msvc.zip` 10,837,994 bytes, `383f1e7460a8d450f3c989f535e0a78945fe05f1100df9c40bd6b37dc6c05957`. No release seal | x64 PE32+, 0.8.2.0, 20 direct imports, 17 modules observed, Windows `NotSigned`. Source inventory M below | CLI lookups for the local EXE and ZIP returned HTTP 404. No verified subject, draft or public ID or digest. Equality NOT RUN |
+| MinGW v0.8.2 | Pre-commit measurement | No release run or distribution wrapper | Linux ARM64 to `x86_64-pc-windows-gnu`. Local Windows Server checked the exact GNU file | `net-identity-agent.exe` 16,425,615 bytes, `20e14c41c42fd05cd7d7630c7be861f46dfd51d41f97209330df17befe2a6f55`. Diagnostic `trueid-0.8.2-agent-windows-x64-mingw.zip` 18,692,576 bytes, `e0619f6d306407d04e4dccdac589be4f3dff0e34d454a4f153c7e77d4e8d8850`. No release seal | x64 PE32+, 0.8.2.0, 12 direct imports, 17 modules observed, Windows `NotSigned`. Source inventory G below | CLI lookups for the local EXE and ZIP returned HTTP 404. No verified subject, draft or public ID or digest. Equality NOT RUN |
 
 **Local package evidence.** Only a completed Windows job may create release
 receipts. Inventory M and G below are source-only CycloneDX 1.6 documents,
@@ -204,7 +242,7 @@ The [PowerShell producer](../../../scripts/windows/build_agent.ps1) checks
 tool identities, records exact compiler and runner measurements and rejects
 dirty or reused inputs. The complete hosted invocation remains unverified.
 
-### Coordinated non-Windows inputs
+### Historical local Linux and Sycope diagnostic builds
 
 These hashes describe the isolated local builds. Hosted bytes can differ.
 There is no final SHA256SUMS. No local or synthetic archive can be promoted.
@@ -274,7 +312,7 @@ Windows x64 agent EXE in two builds. The project eligibility scope is wider.
 | No prohibited scanner | Shipped application functionality | Foundation, certificate | Identity correlation, log collection, DNS and configured SNMP enrichment | Reviewed agent, engine features and CI. No active search for exploitable weaknesses identified. Artifact and API security tests are development checks | PASS | Source scope only. Reassess feature changes |
 | Privacy and user-selected transfers | Agent | Foundation, certificate | [Privacy policy](../../PRIVACY.md), configured engine, mTLS and local queue | `config.rs`, `main.rs`, collectors, `heartbeat.rs`, spool and TLS sender | PASS | Source trace only. Verify each deployment's DNS, engine, ACLs and retention |
 | Additional installation controls for unsolicited transfers | Windows agent application endpoints | Foundation, certificate | Operator must specify engine. Host DNS resolves names | No other agent application destination identified | N/A | Conditional on that scope. New unsolicited transfers require disclosure, policy display and installation-time disable option |
-| Server DNS disclosure and control | Separate engine | Foundation, certificate | Policy identifies automatic PTR lookups and egress controls | `apps/engine/src/dns_resolver.rs` resolves active IPs via system resolver. No verified in-product installation opt-out | BLOCKED | Confirm operator explicitly controls recipients or implement and test installation-time display and disablement before claiming project-wide compliance |
+| Server DNS disclosure and control | Separate engine | Foundation, certificate | Automatic PTR requires explicit consent on fresh installs and upgrades | Local loopback tests on 2026-12-31 and both installer paths | PARTIAL | Verify operator consent and resolver routing on deployment |
 | Warnings and removal | Agent installation | Foundation, certificate | Warning before SCM change, explicit stop and uninstall, retained-data cleanup | `crates/agent/src/main.rs`, `service.rs`, [guide](../../WINDOWS_AGENT.md#installation-and-rollback) | PASS | Source and operator instructions only. See native test record |
 | MFA on both services for all members | GitHub and SignPath | Foundation, certificate | Mandatory in policy | No account-level confirmation | BLOCKED | Owner to verify privately, no recovery data in evidence |
 | Authors, Reviewers, Approvers and human review | Team | Foundation, certificate | Policy requires team review of non-committer changes and scrutiny of build and CI changes | Public owner known. No complete public assignment or enforced review confirmed | BLOCKED | Confirm trusted membership and actual review evidence |
@@ -321,16 +359,18 @@ exception only to qualifying inputs, using the Foundation's reference to
 GPLv3 section 1. Do not extend it to an arbitrary third-party DLL, SDK,
 wheel or copied runtime. No blanket legal or safety conclusion follows.
 
-Read-only GitHub observations on 2026-12-29 UTC showed `main` unprotected,
-no required checks, no listed rulesets or environments and no demonstrated
-release-tag protection. The Windows validation workflow declares read-only repository
+The Windows validation workflow declares read-only repository
 contents access. The coordinated release workflow requires
-manual dispatch. These observations cannot establish
-every individual's permissions, MFA or all possible bypass rights. The
-baseline push exposed 13 successful checks listed in the policy. Before
-requiring checks, confirm their names, app, PR coverage and the new
-`windows-agent-mingw` job. Never translate a green push into a claim of
-mandatory review. No repository setting was changed.
+manual dispatch. Verify the proposed [review controls](../PROCEDURE.md#review-and-recovery-rules)
+before release. An enforced rule, independent eligible reviewers, verified
+no-bypass evidence and deployment approvals are still prerequisites.
+
+The current Linux packaging gate checks compiler artifacts, target features,
+locked sources and license text. Docker retains OS copyright material.
+Review upstream source obligations, FreeRADIUS dictionary attribution,
+qrcodegen-image attribution and MIT terms, SQLite, webpki-roots, runtime
+libraries and MinGW with the owner. Technical inventory checks cannot determine
+redistribution rights or Foundation classification.
 
 ## Form-ready fields
 
@@ -387,7 +427,7 @@ planned and has not been approved or activated.
 
 ## Assurance record
 
-### Test results and exceptions
+### Historical pre-commit test results and exceptions
 
 Observed on an Apple Silicon Mac with Docker Linux ARM64, Python 3.12.16,
 Python 3.11.14 for the connector, Linux Python 3.11.2 for supervision,
@@ -430,7 +470,7 @@ A mismatched test trust root was rejected. Verification used the CLI's
 standard trust roots for the matching official fixture. No policy exemption
 was added to pass these tests.
 
-### Trust boundaries and independent review
+### Trust boundaries and historical technical review
 
 The [procedure](../PROCEDURE.md) contains exact PowerShell, GitHub CLI,
 release, refusal, rollback and future signing steps. Use `make release-rehearsal`
@@ -448,8 +488,8 @@ The local [validation workflow](../../../.github/workflows/windows-agent-smoke.y
 has read-only contents access. The release dispatch guard has no permissions.
 Builds read contents. Control jobs read contents, Actions, checks, pull requests
 and code scanning. Only two proof jobs add OIDC and attestation write rights.
-Only approved staging and publication add contents write. Observation adds
-attestation read. No signer credential is used. DAST now generates disposable
+Only approved staging and publication add contents write. The consumer
+checks public metadata and attestations separately with read-only access. No signer credential is used. DAST now generates disposable
 test values and reads no repository secret. Existing independent CodeQL
 analysis still needs security report upload permissions. No repository-wide
 claim about permission settings or pinned unrelated jobs is made.
@@ -494,11 +534,11 @@ automated reviews cannot authorize a merge or a signature.
 
 ### Remaining gates
 
-The smallest next owner decision is permission for **one scoped local commit**
-after reviewing these changes. No other operation follows from that consent.
-Recheck branch, scope, status and version before acting. Outstanding work
-includes a trusted hosted run for both variants, independent human review,
-owner confirmation of role and MFA
+Review the new bytes independently before authorizing a local commit.
+Any push and hosted validation require separate authorization. Repeat both
+Windows variants and the Linux and Sycope package checks on the new revision.
+Require independent human review and a verified main push. Outstanding prerequisites
+include owner confirmation of role and MFA
 coverage, licensing and DNS disposition, public policy updates, repository
 protections and final anonymous verification. Resolve every matrix gap before
 claiming readiness to submit. Signing needs separate onboarding, approvals,
@@ -519,22 +559,28 @@ planned names. It cannot confer hosted provenance.
 <!-- BEGIN checked inputs -->
 Baseline `v0.8.1` commit `a7126bb7d68a1e8c2a3561e4671e4551e98be664`, tree `e4de707ece09ed8ca9c2747e2c7f8d3aab5e9cbc`.
 
-Scoped changes excluding this page, 60 files. SHA-256 of the UTF-8 lines with LF below `ff3b77c12239f2e992d39eb09e3dca2b85e6e92c4291f8e3df5fbe072c32d5ac`.
+Scoped changes excluding this page, 80 files. SHA-256 of the UTF-8 lines with LF below `3f0f9624ba8b8b835fc13649bb217c1482380cbddc9c117c88ca8c83722b4a33`.
 
 ```text
+4f34b751b166126aa7327f1fd1602541c47359e30af71348652955b613353041  .env.example
 b48493469c00345f5442acc9e90015e2b8d534becdd76c2104b209dbc276a3b9  .gitattributes
-ec240667fbd12538f8976cd6cd2ec778bd38dfee186217f93f91c5d30f4b500d  .github/workflows/release.yml
+31337384e1e2d88b793c6d5607b27e2857aa7a7a0d8917f74fa8f390c03aaa5d  .github/workflows/release-validation.yml
+45eadedb71a3f4af1de54d751eceaff07b38d2a2c6baddba2d2aa37604becf68  .github/workflows/release.yml
 417cdc73579d68c8b0e3ecf45a1bd9c6b2dff93b371060cf8d899883ecbdb8e5  .github/workflows/security-scan.yml
 ce9135bd32562221c01bfb845474355363936d959245822941b6b6595849add7  .github/workflows/windows-agent-smoke.yml
-55677dcb57700765efb08b211782ee68c5bab665c10a107403df9355dbd7ea37  CHANGELOG.md
+3611dbf16bc75f5fc5bdd923bc08fc151203b0ecfa03a988d70e84ed437d4178  CHANGELOG.md
 2e3b54add8bdbc7db1316640ae9d529b135b8a9dfbc879dbf0319cccb10f3607  CONTRIBUTING.md
 a758a378278728d4da8a46781d90188c524bfc16949b0a25209bd8f41941f611  Cargo.lock
+a221dbd93d468c29d248ce6f3fa6483c78793a89e9043cb8ae20d42dc06fc303  Dockerfile
 eab8ee1a3f8675fa2540ea12a2af3b5824889a66f60a20f3c79e18e8a5a307cb  Makefile
-6764931ca3e87a85f9d08e6bb574f7615afe97973ee04cb9a56718194a3fbf11  README.md
+451109c37012682e61b009e7bb9ae0d737862085d3d71f6a82ac0523b2addefc  README.md
 54a40c3c0dff8085637d7c91e3aecb0ea595559e5ef79bfb6a409624bc09278c  REPO_INFO.md
 97facdf235c55a2767672201ab1066bd37b37bb7cfa8c39f2c671ea236617cec  SECURITY.md
 d3751da9f3e3c68ca334edcba43fc2d5a802c2259c4ff20154971cf9be1cf666  apps/cli/Cargo.toml
 a9d3426f801f89e35a34b32755fc0e88706674f80f422ea5a6437283e82f88a2  apps/engine/Cargo.toml
+85aef8c55257e19f88ba7ec86a0c0820f7c550e0aa04a29b6785069149da0707  apps/engine/src/dns_privacy.rs
+fbc8850b0652a7199a34309c47b8f296af245888aee66d37a720ddf2ef71b989  apps/engine/src/dns_resolver.rs
+57f2916e5f31442c9ca36aa0d4dc153614cf9382eff4e0b249bf295150fc77cb  apps/engine/src/main.rs
 7a7735c1f1e13cdccbb67b867394db6061e1c54f4e19ebed73b13fda9367fc34  apps/web/Cargo.toml
 a6b442062fbc4602c0ab3206984cdd1d563b0a8e5b2d309a422a1a1917761a9e  crates/adapter-ad-logs/Cargo.toml
 3b843b980fe447e8f5b07d217808b4e9a6f79589268c09b72e116bd31c447abe  crates/adapter-dhcp-logs/Cargo.toml
@@ -549,33 +595,47 @@ c1131b5fd7a3255bf5a3cb8e4303449abe36ebdeba9f9d1ceb5ebe69c0a0671e  crates/agent/t
 173fd028ca98aa1f0ef3649f20b174dbfbfd283e727a987bdae2bad74e0398a8  crates/common/Cargo.toml
 f9421e1e827dfd25e3b5ea983c90ac69f60050033243d53bdf9959176611a2cf  crates/ingest/Cargo.toml
 8f2811291613d03850577d7f1b5d85a5a087f95605d99c6509dc3245cc401f2e  crates/utils/Cargo.toml
-ac55412e5b8a1e1b32b695621ae25cd182cf7947c61800058724f0b85e1bc1a3  docs/CODE_SIGNING.md
+7b9f8e8a702df311e636f52ad1180345c8060dc4b1430d0400251104c87cf97f  deploy/systemd/trueid.env.example
+4ee154e9618bbdbfea66c6aaabdbd3481704135a4136889bd68e826341e871c9  docker-compose.yml
+a43650e9bf416c47d9befdaa0b049d50eb0fda735c6f710eec51762a1d3700fe  docs/CODE_SIGNING.md
+ca9bbcfa84c20a8f67820af2d7af004d8fe92edde5a636a11bfe851e992b1af7  docs/DEPLOYMENT.md
 ef2e3c1c515f2ecd2ad474a743527af3bdb4a57549fcc97cd011bd9edf9a74cb  docs/INTEGRATION_GUIDE.md
-6f1fad89616dc70e8a9b7f4fba6d0f62af0e96ab6c818050f77a758372146794  docs/PRIVACY.md
+97002bf2a0c927f13ffcc11ef8cf18b95a7d09c71f10cb2cdc84cb90d71efe6e  docs/PRIVACY.md
 ff2cd59f760f4f240a5cc44ce76893cf0d513612c6bc0f702b59884cbcfc7bf3  docs/WINDOWS_AGENT.md
 33ae242a769c788481b81e110e7fdf5844d5df7cf4788823e862eec5cc7cde9a  docs/openapi.yaml
-e137864af906db54319313144b60348c2e340daa5ed6adf65f45e8a506505f4d  docs/releases/PROCEDURE.md
-3cc271263de55964ef06326089464792ca6c9a222d12f425bff92ca7dded5c8c  docs/releases/template.md
+4f22e85eec784e01f0d40985b2c4c66ce654ab353c46953ada4f6e53723829cb  docs/releases/PROCEDURE.md
+3c196e92ad8cff1dd6488167b5221ddb7ec84f79f23b121d0ac00966f7071362  docs/releases/template.md
 2e652021c589650b8f45e5d6e7ec24adf96f03faf520ec694c44fddebab39630  docs/windows/MinGW-w64-runtime.txt
 63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177  docs/windows/winpthreads.txt
+cb385b6840d79b60bb3766a28e726eb845221a1615ccae21c5b169c57425b4bc  scripts/generate-secrets.sh
+c6cab83cbbbecf9e10c1992eda5fc2d1f65531751bf6cf8c94c3be52c5de4c08  scripts/install.sh
+47fc1134f65e4a0335b2492de8379c8b3b8344f5fb75b9d7cbbb8768dd26da4a  scripts/package-systemd.sh
+1fead8494fbe3932df0f8de50611ba35f8c90467190a24385ca3908385e9acc6  scripts/release/checks.py
+8700e6253796e4cb3890963bc2a2a3fa9c86451bb69bce344d14275f59fb9672  scripts/release/linux_notices.py
 47a23159044f54c63c36280c6c5c26900f3533060f79d9d1313494e84d63b6b5  scripts/release/pin-gh.sh
-0785c7bfcaf56eb8ef78f5e8b22033f2c36aedf51baf5f2bcbf0ba9cd8ba63ee  scripts/release/platforms.py
-b56d96af302cbbf29b86562f599769628ffad89e7f916c1f9aa987c516542093  scripts/release/rehearse.py
-6b0de0318245748dd7dad565ae14caec74277366ff679182ddee280b31d4bb25  scripts/release/release.py
+932533147b7c61a6248d869e35ef923c8b246899210365cc70369fb235ab9e2e  scripts/release/platforms.py
+f9775941fec1fc4ffe4672a1bf5d713f7d175b86041b40d29af3c77b0942a674  scripts/release/radius.LICENSE
+6a5bf686cef0b14e80ad544c2317a5bdca912d090bc22208b8acff040c738c26  scripts/release/rehearse.py
+07bb415838187d431c046903f9c22c4bcbb0c58f1fad32197b48b1f2e771d2e8  scripts/release/release.py
+5de1ec4863464b355c64552bc5e3cee8f493f47e6eb77f29803b18c5aa5e25dc  scripts/release/reviews.py
 b77f0581790dbe066a2d78cfde1b9ca9c0d84815a68160187c5c18d42287a3fd  scripts/release/signpath.xml
-0ba6bf60ac49f65b0dcff71d657b3de7b237ea8ceb07886a6056951130fb28df  scripts/release/sycope_package.py
+061c68a0842e51c759884a4be86972c2d4c4aa45d12fbb9ad2b85150f7d3eb31  scripts/release/sycope_package.py
 8f9216f7c56572a9436b8ff02610dbee8545e2c2032bb8455a602e22f04e6b75  scripts/release/templates/Docker.mk
-8921968c09fc685aa5c45429be80bd6e6aee5b0c0b05edb94aeba217aa0f67ab  scripts/release/templates/docker.md.in
-717b5dc9f1a74e748726ab58ee69e88f5904c0b354225fe21180ae318ec90fab  scripts/release/templates/systemd.md.in
-6a680815ae78bd181c0c9fdca27e2fb87ae10e2c33d91920e1652df3e9bcd1e4  scripts/release/test_platforms.py
-f42031e910fabd7c943e2ba43d440a9f1c82e955dc547e57a3c72d37f6c58a7c  scripts/release/test_rehearsal.py
-9ef1d2d8bf2c53dce364a8d59e75306ea972e0975c7d136c43af7c6e45b23cf5  scripts/release/test_release.py
-111d058dd81609bd53b2edffcecc197c90a6899fc286b1b3ec22f5431d660c52  scripts/release/test_sycope_package.py
+8a8aeabb89810e475848bb1f1e831827e36a1fefc0f39c50bebed0f939cc9bb2  scripts/release/templates/docker.md.in
+ed36c4c32f0678d8e7951b3dbfe8985c652fb1b2f2a9472db38c7ce6e3986b9e  scripts/release/templates/systemd.md.in
+8c6f1f0117ce839b43ecb09b14aed1ea2f036d5907bd7a173a583c2e1a912aab  scripts/release/test_gate.py
+2ddf8aa56386c4a698afcd903b4783d496d6882fe99af1fa9e09374360493b96  scripts/release/test_platforms.py
+eccc54294df389f2643cd087ace05dad21a25115dd3ece59ccb054a6add13d58  scripts/release/test_rehearsal.py
+2338eedeab07f112640e77d966824814bfc7074eeee5a131e7d5bafd7be0cea3  scripts/release/test_release.py
+c30e41fb7f200a00f10948fdb25c4b7d873a820351e832875d42840010f5fd8a  scripts/release/test_reverse_dns.py
+1ba400c07d25ac135658fd8e5287aef5010a9e53e877865ae4566540ef48673c  scripts/release/test_reviews.py
+2fc9d78ed243172f2c0a3eb959170b77552a2a4463d20f2aa2bf620f012f8411  scripts/release/test_sycope_package.py
 1ddef7eda2fb45e2efd766e33c4f36a2ae770dfe97d9ed512cfada735005aa1f  scripts/release/test_windows_package.py
 87df027d3decaa8fb3321b4358df337e648ea859a2e2db8a3ce5c1b935ea93e9  scripts/release/windows.py
 4824b17f5455ac47fa89b70bcca6a6a21bec10caf91a020c48eb449824ee787a  scripts/release/windows_pe.py
 bc559174f38ba64ebe8e396ca23d4dd9c3145917407361b113ab8953fb76cbcd  scripts/release/windows_sbom.py
 50613744ee09349a5566b3f4d55d5526426ae93dd9bf014d25cdbe31dc8ec5a9  scripts/release/windows_schema.py
+e29b614021644672b4d0a77789223d7f0b4fc833e463f0d4670c38693634b440  scripts/test_systemd_install.py
 121ae2c0606102492a9326d75d2a26952a1a7ae6b6eb92ba87b0802bf27c9789  scripts/windows/agent_checks.ps1
 0328e3ad522f06a8a01c4d2e3c8a5ba106c9cae8c4d933904b867257ae1626f1  scripts/windows/build_agent.ps1
 1727bd1cb66dcd59ec03f786e92d575f60b9d2ac02b6a5726e0412062f495887  scripts/windows/check_contract.ps1

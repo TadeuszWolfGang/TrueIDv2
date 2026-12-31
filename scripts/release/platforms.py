@@ -12,13 +12,15 @@ import tarfile
 import tempfile
 
 if __package__:
-    from . import release as r
+    from . import release as r, linux_notices as notices
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import release as r
+    import linux_notices as notices
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
-BINS = ("trueid-engine", "trueid-web", "trueid", "trueid-key", "trueid-probe")
+BINS = notices.BINS
+NOTICE = "runtime/" + notices.NOTICE
 
 
 def safe(n):
@@ -84,7 +86,7 @@ def compose(cpu):
 def installer_sources():
     # Match scripts/package-systemd.sh and compare to the checkout, independently
     # of the hashes supplied by the bundle itself.
-    mapping = {"install.sh": "scripts/install.sh"}
+    mapping = {"install.sh": "scripts/install.sh", "runtime/LICENSE": "LICENSE"}
     for n in ("backup", "restore", "check-systemd", "generate-secrets"):
         mapping["runtime/scripts/" + n + ".sh"] = "scripts/" + n + ".sh"
     for n in (
@@ -97,11 +99,20 @@ def installer_sources():
     ):
         mapping["systemd/" + n] = "deploy/systemd/" + n
     for prefix in ("apps/web/assets", "crates/common/migrations"):
-        for n in r.git("ls-files", "--", prefix).splitlines():
-            mapping["runtime/" + n.split("/", 2)[2]] = n
+        # An isolated, non-Git assembly fixture can supply the same exact files.
+        # In a checkout always compare them to the tracked inventory.
+        discovered = set()
+        for item in (r.ROOT / prefix).rglob("*"):
+            r.require(not item.is_symlink(), "linked installation input")
+            if item.is_file():
+                n = item.relative_to(r.ROOT).as_posix()
+                mapping["runtime/" + n.split("/", 2)[2]] = n
+                discovered.add(n)
+        if (r.ROOT / ".git").exists():
+            r.require(discovered == set(r.git("ls-files", "--", prefix).splitlines()), "source drift")
     files = {n: (r.ROOT / src).read_bytes() for n, src in mapping.items()}
-    oui = "data/oui.csv"
-    files["runtime/oui.csv"] = (r.ROOT / oui).read_bytes() if r.git("ls-files", "--", oui) else b""
+    r.require(not (r.ROOT / "data/oui.csv").exists(), "review vendor data redistribution")
+    files["runtime/oui.csv"] = b""
     return files
 
 
@@ -116,14 +127,15 @@ def installer_sums(files, prefix):
     return "".join(lines).encode()
 
 
-def verify_installer(files):
+def verify_installer(files, cpu):
     expected = installer_sources()
     binaries = {"runtime/bin/" + n for n in BINS}
     r.require(
-        set(files) == set(expected) | binaries | {"runtime/SHA256SUMS", "SHA256SUMS"}
+        set(files) == set(expected) | binaries | {NOTICE, "runtime/SHA256SUMS", "SHA256SUMS"}
         and all(files[n] == b for n, b in expected.items()),
         "installer contents",
     )
+    notices.verify(files[NOTICE], cpu, {n: files["runtime/bin/" + n] for n in BINS})
     for prefix in ("runtime/", ""):
         r.require(files[prefix + "SHA256SUMS"] == installer_sums(files, prefix), "installer checksum")
 
@@ -139,7 +151,7 @@ def systemd(path, cpu):
             safe(name)
             r.require(name not in files, "duplicate installer file")
             files[name] = z.extractfile(t).read()
-    verify_installer(files)
+    verify_installer(files, cpu)
     for n in BINS:
         b = files["runtime/bin/" + n]
         r.require(
@@ -250,6 +262,43 @@ def linux(out, cpu, inputs, *, load=False):
     files = systemd(inputs / f"trueid-systemd-linux-{cpu}.tar.gz", cpu)
     if load:
         load_image(image, tag)
+    verify_and_pack(out, cpu, image, files, allowed_ids, tag)
+
+
+# Reviewed Ubuntu 24.04 copyright and common license texts, independent of
+# runtime version bumps. A changed text requires a fresh redistribution review.
+OS_LICENSES = "666df0df63b297ca846ea9ae637561f8149814c178ba4793c36da633e1ccd486"
+
+
+def os_notices(status, docs, common):
+    """Carry Ubuntu package versions and the original copyrights outside the image too."""
+    packages = {"libc6", "libgcc-s1", "tzdata", "ca-certificates", "base-files"}
+    inputs, rows = {}, []
+    for block in status.decode().strip().split("\n\n"):
+        name, = re.findall(r"^Package: (\S+)$", block, re.M)
+        version, = re.findall(r"^Version: (\S+)$", block, re.M)
+        r.require(name in packages, "unknown or duplicate Ubuntu component")
+        packages.remove(name)
+        text = docs / name / "copyright"
+        r.require(not text.is_symlink() and text.is_file() and text.stat().st_size, "missing OS copyright")
+        raw = text.read_bytes()
+        inputs[f"usr/share/doc/{name}/copyright"] = raw
+        rows.append(f"\n== Ubuntu 24.04 / {name} {version} ==\n".encode() + raw)
+    r.require(not packages, "incomplete Ubuntu inventory")
+    for text in common.iterdir():
+        if text.is_symlink():
+            aliases = {"GPL": "GPL-3", "LGPL": "LGPL-3", "GFDL": "GFDL-1.3"}
+            r.require(aliases.get(text.name) == str(text.readlink()), "unsafe system license link")
+            continue
+        r.require(text.is_file(), "invalid system license")
+        inputs["usr/share/common-licenses/" + text.name] = text.read_bytes()
+    inventory = "".join(name + "\n" + hashlib.sha256(raw).hexdigest() + "\n"
+                        for name, raw in sorted(inputs.items()))
+    r.require(hashlib.sha256(inventory.encode()).hexdigest() == OS_LICENSES, "review Ubuntu license texts")
+    return b"\n".join(sorted(rows))
+
+
+def verify_and_pack(out, cpu, image, files, allowed_ids, tag):
     # Verify the exported image, never an unrelated container on the runner.
     actual = docker("image", "inspect", tag, "--format", "{{.Id}}")
     r.require(actual in allowed_ids, "local image identity")
@@ -278,6 +327,8 @@ def linux(out, cpu, inputs, *, load=False):
                 ("/app/assets", "assets"),
                 ("/app/migrations", "migrations"),
                 ("/app/oui.csv", "oui.csv"),
+                ("/usr/share/doc/trueid/THIRD-PARTY-NOTICES.txt", notices.NOTICE),
+                ("/usr/share/doc/trueid/LICENSE", "LICENSE"),
             ]:
                 docker("cp", cid + ":" + src, Path(work) / dst)
             observed = {
@@ -289,12 +340,20 @@ def linux(out, cpu, inputs, *, load=False):
                 k: v
                 for k, v in files.items()
                 if k.startswith(("runtime/bin/", "runtime/assets/", "runtime/migrations/"))
-                or k == "runtime/oui.csv"
+                or k in ("runtime/oui.csv", "runtime/LICENSE", NOTICE)
             }
             r.require(observed == expected, "installer and Docker mismatch")
+            docs = Path(work) / "doc"
+            docker("cp", cid + ":/usr/share/doc", docs)
+            status = Path(work) / "status"
+            docker("cp", cid + ":/var/lib/dpkg/status", status)
+            common = Path(work) / "common"
+            docker("cp", cid + ":/usr/share/common-licenses", common)
+            os_text = os_notices(status.read_bytes(), docs, common)
     finally:
         docker("rm", cid)
-    for kind, items in [("docker", {**compose(cpu), "image.tar": image}), ("systemd", files)]:
+    bundle = {**compose(cpu), "image.tar": image, notices.NOTICE: files[NOTICE] + os_text}
+    for kind, items in [("docker", bundle), ("systemd", files)]:
         items["LICENSE"] = (r.ROOT / "LICENSE").read_bytes()
         items["README.md"] = (
             (TEMPLATES / (kind + ".md.in"))

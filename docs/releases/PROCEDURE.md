@@ -21,7 +21,7 @@ make test-integration
 make check-supervisors test-supervisors
 cargo audit
 cargo deny --locked check all
-actionlint .github/workflows/windows-agent-smoke.yml .github/workflows/release.yml
+actionlint .github/workflows/windows-agent-smoke.yml .github/workflows/release.yml .github/workflows/release-validation.yml
 ```
 
 Run the supervisor lifecycle tests on Linux. For a version change update the workspace
@@ -42,6 +42,75 @@ The validation workflow builds both candidates on fresh GitHub-hosted Windows ma
 The v0.8.1 workflow produced a candidate-only receipt. Validation receipts are
 never release inputs. The [service verifier](../../scripts/windows/verify_trueid_agent.ps1)
 inspects an installed service. Its optional restart changes operational state.
+
+## Candidate checks and historical evidence
+
+[Validation](../../.github/workflows/release-validation.yml) runs on every PR to main and
+push to main. It adds four required main-push jobs, with read-only contents access.
+The job names are `release-contracts`, `package-linux-amd64`, `package-linux-arm64`
+and `package-sycope`. The two Linux jobs check Docker and systemd for their native
+architecture. The Sycope job installs locked wheels from its extracted ZIP offline.
+The jobs have no production environment or upload step. PR tests use the synthetic
+merge checkout. Record its tree and the PR head separately. A new push to main
+must establish its own successful checks for the exact resulting commit.
+Do not require the path-filtered devcontainer build on every change.
+
+The rehearsal checks the v0.8.2 snapshot against the pinned v0.8.1 commit while
+the workspace version is 0.8.2. Include new inputs in the reviewed scope before
+regeneration. A release-only change to the changelog also requires regeneration.
+The dispatch gate requires the first version heading to be unique for the target
+and dated YYYY-MM-DD in UTC, no later than today. Ordinary tests allow Unreleased.
+For a later development version the offline tests continue without comparing new
+work to the frozen v0.8.2 page. Review a new baseline, snapshot mapping, reviewer
+roster and release-range policy for that cycle before promotion.
+
+## Review and recovery rules
+
+For v0.8.2, start at v0.8.1 peeled to
+`a7126bb7d68a1e8c2a3561e4671e4551e98be664`. Require full history.
+Each first-parent integration must be a two-parent merge of one same-repository
+PR into main. The approved head must include the preceding main tip. Both its
+tree and the merge tree must agree exactly. Resolve conflicts on the PR branch,
+then obtain fresh review. Direct pushes, squash, rebase-only integration,
+unattributed contributions and incomplete PR history stop this release.
+
+Before review, the owner must establish and freeze the exhaustive set of
+eligible independent human reviewers for this cycle. Verify authority, MFA,
+identities, aliases, contributor conflicts, protection history and eligibility
+at review time. Record the roster in the repository variable
+`TRUEID_V082_REVIEWER_IDS` as comma-separated positive numeric GitHub IDs.
+This is a proposed owner prerequisite. No credentials or example roster are
+provided. The gate excludes the author and commit participants. Comments have
+no vote. A trusted change request requires that reviewer's later valid approval
+on the final head before merge. Outside objections remain visible for triage.
+Never clear real feedback or override repository enforcement. AI review cannot vote.
+
+The release token must see the active main PR rule, required count, stale-review
+dismissal and an explicitly empty bypass list. A protected flag alone is insufficient.
+GitHub can [omit bypass actors](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset).
+Missing proof blocks dispatch progression even after a manual settings review.
+Do not add an administrative token. If necessary, obtain separate approval for
+a verifiable policy evidence source. Independently confirm environment and
+tag restrictions, no bypasses, emergency recovery and availability of reviewers.
+
+The check gate compares the full run inventory, workflow definitions, first-attempt
+jobs, their issuing app and suite, all check runs and separate CodeQL evidence.
+It reads `filter=all` to retain the full result history. Legacy commit statuses
+use anonymous public reads bound to repository and SHA. Access denial or rate
+limits stop the gate. The 120-second observation budget includes read time and
+bounded backoff. A result arriving after the deadline cannot authorize promotion.
+A lost page, denied read, failure or unknown promotion state stops the run.
+A prior first-attempt release refusal can be reconciled only at dispatch or
+gate, before any producer executed, with no artifacts, conflicting release or
+unexplained checks. Examine prior attempts and the tag independently. Even a
+clean refusal requires fresh owner authorization for a new run.
+
+For each Linux archive inspect the application notices and target features,
+native code and retained system copyright files. Compare them with locked
+sources and compiler output. Review redistribution and source obligations
+before publishing. Retain the notices on installation. For Sycope compare
+the ZIP digest to both SHA256SUMS and the verification record's platforms map.
+Only Windows has the four proposed attestation subjects.
 
 ## Operator gates
 
@@ -135,6 +204,28 @@ software as documented in the [deployment guide](../DEPLOYMENT.md).
 
 ## Verify both downloads
 
+### Independent read-only recovery
+
+Publication ends the original workflow. Observation runs separately and cannot
+change that workflow's conclusion. Before approving publication, preserve the
+stage record outside the draft. It contains run ID, commit, tree, release ID,
+asset-ID digest and SHA-256 of SHA256SUMS. Check each value against the reviewed
+assembly and draft. For the ID digest, sort the (filename, numeric asset ID)
+pairs and SHA-256 the UTF-8 bytes of Python's default `json.dumps` representation.
+Do not reconstruct these expectations from the public response.
+
+The consumer requires the complete successful attempt 1, every producer,
+both proof jobs and their four attestation steps, the stage and publish
+operations, exact reviewed source, annotated tag and local bytes from the
+independently verified assembly. It checks metadata and proofs without
+downloading public binaries. A timeout means UNVERIFIED. Repeat only the
+read-only verification command with the same trusted inputs. Never repeat a
+write, rerun the producer or touch a draft to recover an observation.
+A failed or ambiguous publication, mismatched digest, absent staging record,
+unavailable original job evidence or failed proof requires investigation.
+Older callers must supply all three new staging arguments.
+
+
 Use [GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify)
 with the pinned CLI in [pin-gh.sh](../../scripts/release/pin-gh.sh). Its installer
 is for hosted Linux x64. On other platforms verify the same CLI version from its
@@ -145,7 +236,7 @@ unverified download. Keep a separate destination for each extracted executable.
 
 ```sh
 set -eu
-: "$TAG" "$RELEASE_COMMIT" "$RUN_ID" "$ASSETS"
+: "$TAG" "$RELEASE_COMMIT" "$RUN_ID" "$ASSETS" "$RELEASE_ID" "$ASSET_IDS_SHA256" "$SUMS_SHA256"
 repo=TadeuszWolfGang/TrueIDv2
 workflow=$repo/.github/workflows/release.yml
 test "$(git rev-parse "$TAG^{commit}")" = "$RELEASE_COMMIT"
@@ -154,7 +245,8 @@ test -z "$(git status --porcelain --untracked-files=all)"
 test "$(gh version | head -1 | cut -d' ' -f3)" = 2.107.0
 gh run view "$RUN_ID" --repo "$repo" --attempt 1 --json headSha,event,jobs,conclusion,url
 python3.12 -IB scripts/release/release.py verify --directory "$ASSETS" \
-    --tag "$TAG" --commit "$RELEASE_COMMIT" --run-id "$RUN_ID"
+    --tag "$TAG" --commit "$RELEASE_COMMIT" --run-id "$RUN_ID" \
+    --release-id "$RELEASE_ID" --asset-ids-sha256 "$ASSET_IDS_SHA256" --sums-sha256 "$SUMS_SHA256"
 for variant in msvc mingw; do
   name="trueid-${TAG#v}-agent-windows-x64-$variant"
   output="$ASSETS-extracted-$variant"

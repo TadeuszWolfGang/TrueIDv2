@@ -90,13 +90,39 @@ Session cookies, accounts, API credentials and audit records require
 protection. Configured LDAP or OIDC providers receive authentication
 traffic. Use secure transports and limit permissions at both ends.
 
-**DNS requires specific attention.** The engine performs background reverse
-lookups of active IP addresses via its resolver. Queries may reveal internal
-addresses to DNS operators or upstream resolvers. Before starting the engine,
-check the effective resolver and its forwarding policy, restrict egress and
-keep private lookups internal. Changing the interval does not disable this
-feature. There is no verified installation-time switch to opt out. Do not
-deploy where those recipients or queries are unauthorized.
+### Automatic reverse DNS
+
+Starting with 0.8.2, the engine leaves automatic hostname enrichment **off**
+unless the operator explicitly opts in. A PTR query encodes the address of an
+active mapping. Configured resolvers and their upstream forwarders can learn
+internal IP addresses. Before enabling this feature, verify authorization,
+review the resolver and its forwarding policy, and restrict DNS egress.
+
+The engine reads `TRUEID_REVERSE_DNS` from its process environment once at
+startup, before automatic dotenv discovery. Only the exact value `true`
+enables the background task. Missing, empty, unreadable and invalid values
+leave it off. A deployment tool that cannot read its own required environment
+file may instead refuse to start. Existing database interval and cache TTL
+settings affect timing only. Upgrades without a choice now stop automatic
+queries. Keep existing keys, data and explicit settings when upgrading.
+
+- **Docker Compose** — in the project's private `.env` file set
+  `TRUEID_REVERSE_DNS=true` to enable or `TRUEID_REVERSE_DNS=false` to disable.
+  An exported shell value takes precedence. Run `unset TRUEID_REVERSE_DNS`
+  to use the file and recreate the engine with
+  `docker compose up -d --force-recreate engine`. Restarting the old container
+  keeps its previous environment.
+- **systemd** — set the same entry in the root-only `/opt/trueid/.env`
+  read by the engine unit and run `systemctl restart trueid-engine.service`.
+- **Direct execution** — provide the setting explicitly in the launch
+  environment. A file discovered by the engine alone cannot enable PTR.
+
+Allow the running engine to stop before assuming queries have ceased.
+Opting out preserves existing cache entries under the usual retention policy.
+It does not recall disclosures, prevent normal forward lookups or change
+authentication, collection or transport.
+
+### Other recipients
 
 Optional, separately configured destinations may include:
 

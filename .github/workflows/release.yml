@@ -41,11 +41,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - run: bash scripts/release/pin-gh.sh
-      - run: python3 -IB scripts/release/rehearse.py
+      - run: python3 -IB scripts/release/rehearse.py --candidate
       - run: python3 -IB scripts/release/release.py gate
         env:
+          TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
           GH_TOKEN: ${{ github.token }}
 
   msvc:
@@ -260,20 +261,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - run: bash scripts/release/pin-gh.sh
       - name: Check exact artifact and receipt
         run: python3 -IB scripts/release/release.py attest --variant msvc
         env:
+          TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS: >-
             {"msvc":{"id":"${{ needs.msvc.outputs.id }}","digest":"${{ needs.msvc.outputs.digest }}"}}
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - name: Attest exe
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: exe
         with:
           subject-path: ${{ runner.temp }}/release/extracted/net-identity-agent.exe
           create-storage-record: false
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - name: Attest zip
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: zip
         with:
           subject-path: ${{ runner.temp }}/release/msvc/*.zip
@@ -317,20 +321,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - run: bash scripts/release/pin-gh.sh
       - name: Check exact artifact and receipt
         run: python3 -IB scripts/release/release.py attest --variant mingw
         env:
+          TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS: >-
             {"mingw":{"id":"${{ needs.mingw.outputs.id }}","digest":"${{ needs.mingw.outputs.digest }}"}}
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - name: Attest exe
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: exe
         with:
           subject-path: ${{ runner.temp }}/release/extracted/net-identity-agent.exe
           create-storage-record: false
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - name: Attest zip
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: zip
         with:
           subject-path: ${{ runner.temp }}/release/mingw/*.zip
@@ -372,11 +379,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - run: bash scripts/release/pin-gh.sh
       - name: Reconcile exact inputs, verify each bundle and seal all deliverables
         run: python3 -IB scripts/release/release.py assemble
         env:
+          TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS: >-
             {"msvc":{"id":"${{ needs.msvc.outputs.id }}","digest":"${{ needs.msvc.outputs.digest }}"},
@@ -416,11 +424,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - run: bash scripts/release/pin-gh.sh
-      - id: operation
+      - name: Validate and stage
+        id: operation
         run: python3 -IB scripts/release/release.py stage
         env:
+          TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS: >-
             {"final":{"id":"${{ needs.assemble.outputs.id }}","digest":"${{ needs.assemble.outputs.digest }}"}}
@@ -440,37 +450,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 0
       - run: bash scripts/release/pin-gh.sh
-      - id: operation
+      - name: Validate and publish
+        id: operation
         run: python3 -IB scripts/release/release.py publish
         env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_ID: ${{ needs.stage.outputs.rid }}
-          ASSET_IDS: ${{ needs.stage.outputs.ids }}
-          ARTIFACTS: >-
-            {"final":{"id":"${{ needs.assemble.outputs.id }}","digest":"${{ needs.assemble.outputs.digest }}"}}
-
-  observe:
-    needs: [assemble, stage, publish]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      attestations: read
-      contents: read
-      actions: read
-      checks: read
-      pull-requests: read
-      security-events: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - run: bash scripts/release/pin-gh.sh
-      - id: operation
-        run: python3 -IB scripts/release/release.py observe
-        env:
+          TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
           GH_TOKEN: ${{ github.token }}
           DRAFT_ID: ${{ needs.stage.outputs.rid }}
           ASSET_IDS: ${{ needs.stage.outputs.ids }}

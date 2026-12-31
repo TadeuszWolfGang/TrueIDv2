@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
+import time
 import datetime as dt
 import hashlib
 import json
@@ -18,6 +20,12 @@ import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+    sys.modules["scripts.release.release"] = sys.modules[__name__]
+
+REPO_ID = 1152658244
+BASELINE = "a7126bb7d68a1e8c2a3561e4671e4551e98be664"
 REPO = "TadeuszWolfGang/TrueIDv2"
 URL = "https://github.com/" + REPO
 WORKFLOW = ".github/workflows/release.yml"
@@ -26,6 +34,7 @@ GH = "2.107.0"
 VARIANTS = ("msvc", "mingw")
 PLATFORMS = ("amd64", "arm64", "sycope")
 REQUIRED = {
+    "release-validation": ["release-contracts", "package-linux-amd64", "package-linux-arm64", "package-sycope"],
     "windows-agent-smoke": ["windows-agent-smoke", "windows-agent-mingw"],
     "windows-web-jwt": ["windows-web-jwt"],
     "CodeQL": ["Analyze (rust)"],
@@ -79,7 +88,7 @@ def version():
     return toml("crates/agent/Cargo.toml")["package"]["version"]
 
 
-def versions():
+def versions(*, release=False):
     v = version()
     require(
         re.fullmatch(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}", v)
@@ -94,6 +103,14 @@ def versions():
     )
     require(f"\n  version: {v}\n" in (ROOT / "docs/openapi.yaml").read_text(), "OpenAPI drift")
     require(f"## [{v}]" in (ROOT / "CHANGELOG.md").read_text(), "missing changelog")
+    if release:
+        text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        headings = re.findall(r"^## +\[([^\]\n]+)\]([^\n]*)$", text, re.M)
+        require(headings and headings[0][0] == v and sum(key == v for key, _ in headings) == 1,
+                "missing, wrong or duplicate release heading")
+        date = re.fullmatch(r" — (\d{4}-\d{2}-\d{2})", headings[0][1])
+        require(date and dt.date.fromisoformat(date[1]) <= dt.datetime.now(dt.timezone.utc).date(),
+                "finalize the release date")
     pin = toml("rust-toolchain.toml")["toolchain"]["channel"]
     require(re.fullmatch(r"\d+\.\d+\.\d+", pin), "floating Rust pin")
     return v
@@ -104,6 +121,7 @@ def identity(env, commit, tree):
     workflow = REPO + "/" + WORKFLOW + "@" + ref
     for key, value in dict(
         GITHUB_REPOSITORY=REPO,
+        GITHUB_REPOSITORY_ID=str(REPO_ID),
         GITHUB_EVENT_NAME="workflow_dispatch",
         GITHUB_REF=ref,
         GITHUB_REF_PROTECTED="true",
@@ -132,9 +150,21 @@ def peel(obj, read_tag):
     raise ValueError("tag nesting")
 
 
+READ_DEADLINE = ContextVar("check_deadline", default=None)
+
+
+def read_timeout(limit):
+    deadline = READ_DEADLINE.get()
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, "check deadline exceeded during evidence read")
+    return min(limit, remaining)
+
+
 def cli(*args, json_output=True, output=None, stdin=None):
     cmd = ["gh", *args]
-    p = subprocess.run(cmd, check=True, stdout=output or subprocess.PIPE, input=stdin, timeout=360)
+    p = subprocess.run(cmd, check=True, stdout=output or subprocess.PIPE, input=stdin, timeout=read_timeout(360))
     if output is None:
         return loads(p.stdout) if json_output else p.stdout
 
@@ -143,28 +173,69 @@ def api(path, **kw):
     return cli("api", "repos/" + REPO + "/" + path, **kw)
 
 
+def list_page(route):
+    # Array endpoints have no total_count. Check the Link header without following arbitrary URLs.
+    raw = cli("api", "--include", "repos/" + REPO + "/" + route, json_output=False)
+    headers, sep, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
+    require(sep and re.match(rb"HTTP/\S+ 200\b", headers), "missing page headers")
+    links = [h for h in headers.splitlines() if h.lower().startswith(b"link:")]
+    require(len(links) <= 1, "ambiguous pagination links")
+    return loads(body), any(b'rel="next"' in h for h in links)
+
+
+def pages(path, key=None, *, read=None):
+    """Stable bounded traversal. Saturated search results, truncation and duplicates refuse."""
+    def scan():
+        rows, seen = [], set()
+        total = None
+        for number in range(1, 101):
+            route = path + ("&" if "?" in path else "?") + f"per_page=100&page={number}"
+            if key:
+                obj = (read or api)(route)
+                require(isinstance(obj, dict) and key in obj and "total_count" in obj, "missing page")
+                if total is None:
+                    total = obj["total_count"]
+                require(type(total) is int and total == obj["total_count"] and 0 <= total <= 10000,
+                        "page count drift")
+                require(not (key == "workflow_runs" and total >= 1000), "ambiguous run search limit")
+                batch = obj[key]
+                require(isinstance(batch, list) and len(batch) == min(100, total - len(rows)),
+                        "truncated page")
+                more = len(rows) + len(batch) < total
+            else:
+                batch, more = list_page(route)
+                if not more and len(batch) == 100:
+                    # Even a stripped next-link must not conceal a later veto.
+                    probe, continues = list_page(route.rsplit("=", 1)[0] + "=" + str(number + 1))
+                    require(probe == [] and not continues, "missing next-page link")
+                require(isinstance(batch, list) and len(batch) <= 100 and (not more or len(batch) == 100)
+                        and (number == 1 or batch), "truncated collection")
+            for item in batch:
+                require(isinstance(item, dict), "malformed collection")
+                identity = item.get("id", item.get("sha", json.dumps(item, sort_keys=True)))
+                require(identity is not None and identity not in seen, "duplicate evidence or repeated page")
+                seen.add(identity)
+                rows.append(item)
+            if not more:
+                return rows, number
+        raise ValueError("unbounded evidence")
+
+    rows, count = scan()
+    if count > 1:
+        require(scan() == (rows, count), "page content drift")
+    return rows
+
+
 def require_checks(runs, commit, jobs):
-    # The newest *push* per required workflow must be complete, on main, at this exact commit.
-    for name, checks in REQUIRED.items():
-        path = ".github/workflows/" + ("codeql" if name == "CodeQL" else name) + ".yml"
-        matches = [r for r in runs if r["path"] == path and r["name"] == name]
-        require(matches, "missing " + name)
-        run = max(matches, key=lambda x: x["id"])
-        require(
-            run["head_sha"] == commit
-            and run["head_branch"] == "main"
-            and run["event"] == "push"
-            and run["head_repository"]["full_name"] == REPO
-            and run["conclusion"] == "success",
-            "unverified main check: " + name,
-        )
-        actual = jobs(run["id"])
-        require(
-            actual
-            and all(j["conclusion"] == "success" and j["head_sha"] == commit for j in actual)
-            and set(checks) <= {j["name"] for j in actual},
-            "failed or incomplete jobs: " + name,
-        )
+    from scripts.release import checks
+
+    return checks.require_checks(runs, commit, jobs)
+
+
+def producer_success(run, jobs, s):
+    from scripts.release import checks
+
+    return checks.producer_success(run, jobs, s)
 
 
 def approvals(environments, history, actor):
@@ -192,8 +263,38 @@ def approvals(environments, history, actor):
         )
 
 
+def tag_identity(s, read):
+    ref = s["ref"]
+    tag = read("git/ref/" + ref[5:])
+    obj = tag["object"]
+    require(tag["ref"] == ref and obj["type"] == "tag"
+            and obj["sha"] == git("rev-parse", "--verify", ref), "annotated tag drift")
+    annotated = read("git/tags/" + obj["sha"])
+    require(annotated["sha"] == obj["sha"] and annotated["tag"] == ref.split("/")[-1]
+            and annotated["object"] == dict(annotated["object"], type="commit", sha=s["commit"]),
+            "wrong annotated tag target")
+    require(read("git/commits/" + s["commit"])["tree"]["sha"] == s["tree"], "tree drift")
+
+
+def current(s):
+    from scripts.release import checks
+
+    require(api("branches/main")["protected"] is True, "unprotected main")
+    tag_identity(s, api)
+    main = api("git/ref/heads/main")
+    require(main["ref"] == "refs/heads/main" and main["object"]["type"] == "commit"
+            and main["object"]["sha"] == s["commit"], "main drift")
+    run = api("actions/runs/" + s["run"])
+    checks.release_run(run, s)
+    checks.definition(run, api)
+    require(run["status"] == "in_progress" and run["actor"]["type"] == "User", "run drift")
+    return run
+
+
 def context():
-    versions()
+    from scripts.release import checks, reviews
+
+    versions(release=True)
     require(
         not git("status", "--porcelain", "--untracked-files=all")
         and not git("ls-files", "--others", "-i", "--exclude-standard"),
@@ -201,84 +302,38 @@ def context():
     )
     s = identity(os.environ, git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}"))
     require(cli("version", json_output=False).decode().split()[2] == GH, "unexpected gh version")
-    tip = s["commit"]
-    require(api("branches/main")["protected"] is True, "unprotected main")
-    tag = peel(api("git/ref/" + s["ref"][5:])["object"], lambda sha: api("git/tags/" + sha))
-    require(api("git/ref/heads/main")["object"]["sha"] == tag == tip, "tag/main drift")
-    require(api("git/commits/" + tip)["tree"]["sha"] == s["tree"], "tree drift")
-    run = api("actions/runs/" + s["run"])
-    require(
-        run["head_sha"] == tip
-        and run["run_attempt"] == 1
-        and run["event"] == "workflow_dispatch"
-        and run["path"] == WORKFLOW
-        and run["repository"]["full_name"] == REPO
-        and run["head_branch"] == s["ref"].split("/")[-1]
-        and run["status"] == "in_progress",
-        "run drift",
-    )
-    require_checks(
-        api("actions/runs?event=push&head_sha=" + tip + "&branch=main&per_page=100")["workflow_runs"],
-        tip,
-        lambda i: api(f"actions/runs/{i}/jobs?filter=latest&per_page=100")["jobs"],
-    )
-    prs = api("commits/" + tip + "/pulls")
-    require(
-        any(
-            p["base"]["ref"] == "main"
-            and p["base"]["repo"]["full_name"] == REPO
-            and p["merged_at"]
-            and p["merge_commit_sha"] == tip
-            and approved(p, tip)
-            for p in prs
-        ),
-        "reviewed merge to main required",
-    )
-    checks = api("commits/" + tip + "/check-runs?per_page=100")
-    require(
-        0 < checks["total_count"] == len(checks["check_runs"])
-        and all(
-            c["conclusion"] == "success"
-            for c in checks["check_runs"]
-            if c["check_suite"]["id"] != run["check_suite_id"]
-        ),
-        "main check drift",
-    )
-    require(not api("code-scanning/alerts?ref=refs/heads/main&state=open&per_page=1"), "open CodeQL alerts")
+    run = current(s)
+    job = os.environ["GITHUB_JOB"]
+    checks.wait(s, run, os.environ["DRAFT_ID"] if job == "publish" else None)
+    reviews.coverage(s["commit"], s["tree"])
+    require(not pages("code-scanning/alerts?ref=refs/heads/main&state=open"), "open CodeQL alerts")
     envs = []
     for name in ("trueid-stage", "trueid-publish"):
         env = api("environments/" + name)
-        require(env["name"] == name, "environment drift")
+        require(env["name"] == name and type(env["id"]) is int and env["id"] > 0
+                and env.get("can_admins_bypass") is False, "environment drift or bypass")
         envs.append(env)
-        rules = env["protection_rules"]
         require(
             any(
-                x["type"] == "required_reviewers" and x["reviewers"] and x.get("prevent_self_review")
-                for x in rules
+                x["type"] == "required_reviewers" and x.get("prevent_self_review") is True
+                and any(y["type"] == "User" for y in x["reviewers"])
+                for x in env["protection_rules"]
             ),
             "missing protected environment " + name,
         )
-    if os.environ["GITHUB_JOB"] in ("stage", "publish", "observe"):
-        history = api("actions/runs/" + s["run"] + "/approvals")
-        approvals(envs[:1] if os.environ["GITHUB_JOB"] == "stage" else envs, history, run["actor"]["id"])
+    require(envs[0]["id"] != envs[1]["id"], "same approval environment")
+    if job in ("stage", "publish"):
+        history = pages("actions/runs/" + s["run"] + "/approvals")
+        approvals(envs[:1] if job == "stage" else envs, history, run["actor"]["id"])
+    again = current(s)
+    require(all(run[k] == again[k] for k in ("workflow_id", "check_suite_id", "actor")), "producer drift")
     return s
 
 
-def approved(pr, tip):
-    reviews = api(f"pulls/{pr['number']}/reviews?per_page=100")
-    require(len(reviews) < 100, "review pagination requires manual resolution")
-    last = {}
-    for review in reviews:
-        if review["state"] in ("CHANGES_REQUESTED", "DISMISSED", "APPROVED"):
-            last[review["user"]["login"]] = review
-    return any(
-        x["state"] == "APPROVED"
-        and x["commit_id"] == pr["head"]["sha"]
-        and name != pr["user"]["login"]
-        and x["user"]["type"] == "User"
-        and x["author_association"] in ("OWNER", "MEMBER", "COLLABORATOR")
-        for name, x in last.items()
-    ) and not any(x["state"] == "CHANGES_REQUESTED" for x in last.values())
+def approved(pr, tip, minimum=1):
+    from scripts.release import reviews
+
+    return reviews.approved(pr, tip, minimum)
 
 
 def winbase(v):
@@ -604,9 +659,9 @@ def draft(s, folder):
     verify_sums(folder)
     title, body = notes()
     tag = "v" + version()
-    releases = api("releases?per_page=100")
+    releases = pages("releases")
     require(
-        len(releases) < 100 and not any(x["tag_name"] == tag for x in releases),
+        not any(x["tag_name"] == tag for x in releases),
         "release exists or ambiguous history",
     )
     data = {
@@ -671,9 +726,9 @@ def publish(s, folder, rid, ids):
     d = api(route)
     verify_release(d, folder, s, int(rid), True, title, body)
     require(asset_ids(d) == ids, "draft asset IDs changed")
-    releases = api("releases?per_page=100")
+    releases = pages("releases")
     require(
-        len(releases) < 100 and [r["id"] for r in releases if r["tag_name"] == d["tag_name"]] == [int(rid)],
+        [r["id"] for r in releases if r["tag_name"] == d["tag_name"]] == [int(rid)],
         "competing draft",
     )
     # Keep the read/check window short. GitHub does not expose a release-wide transaction.
@@ -707,7 +762,8 @@ def anonymous(route):
                 "--max-time",
                 "45",
                 "https://api.github.com/repos/" + REPO + "/" + route,
-            ]
+            ],
+            timeout=read_timeout(45),
         )
     )
 
@@ -729,7 +785,7 @@ def observe(s, folder, rid, ids):
         )
         print(a["id"], a["name"], a["size"], a["digest"])
     check_proof(folder, loads((folder / record_name()).read_bytes()), s, public=True)
-    print("Public metadata and attestations verified against staged bytes. No public binary downloads.")
+
 
 
 def output(name, value):
@@ -738,60 +794,69 @@ def output(name, value):
         f.write(name + "=" + value + "\n")
 
 
-def verify_public(folder, tag, commit, run):
-    """Read-only check from a separately reviewed checkout and an independently chosen run."""
+def verify_public(folder, tag, commit, run, rid, ids, sums):
+    """Repeatable consumer verification with independently preserved staging anchors."""
+    from scripts.release import checks
+
     require(
-        tag == "v" + versions()
+        tag == "v" + versions(release=True)
         and re.fullmatch("[0-9a-f]{40}", commit)
-        and re.fullmatch("[1-9][0-9]{0,19}", run),
-        "expected reviewed tag, full SHA and run ID",
+        and all(re.fullmatch("[1-9][0-9]{0,19}", i) for i in (run, rid))
+        and all(re.fullmatch("[0-9a-f]{64}", i) for i in (ids, sums)),
+        "missing trusted tag, commit, run, release, asset identities or checksum anchor",
     )
     require(
         git("rev-parse", "HEAD") == git("rev-parse", "refs/tags/" + tag + "^{commit}") == commit
-        and not git("status", "--porcelain", "--untracked-files=all"),
+        and not git("status", "--porcelain", "--untracked-files=all")
+        and not git("ls-files", "--others", "-i", "--exclude-standard"),
         "unreviewed checkout",
     )
     require(cli("version", json_output=False).decode().split()[2] == GH, "unexpected gh version")
     ref = "refs/tags/" + tag
     s = dict(
-        commit=commit,
-        tree=git("rev-parse", "HEAD^{tree}"),
-        ref=ref,
-        workflow=REPO + "/" + WORKFLOW + "@" + ref,
-        sha=commit,
-        run=run,
-        attempt="1",
+        commit=commit, tree=git("rev-parse", "HEAD^{tree}"), ref=ref,
+        workflow=REPO + "/" + WORKFLOW + "@" + ref, sha=commit, run=run, attempt="1",
     )
-    info = anonymous("actions/runs/" + run)
-    require(
-        info["id"] == int(run)
-        and info["repository"]["full_name"] == REPO
-        and info["head_sha"] == commit
-        and info["event"] == "workflow_dispatch"
-        and info["head_branch"] == tag
-        and info["path"] == WORKFLOW
-        and info["run_attempt"] == 1
-        and info["conclusion"] == "success",
-        "public workflow run mismatch",
-    )
-    d = anonymous("releases/tags/" + tag)
-    observe(s, folder, str(d["id"]), asset_ids(d))
+    route = "actions/runs/" + run
+    tag_identity(s, anonymous)
+    info = anonymous(route)
+    checks.definition(info, anonymous, active=False)
+    jobs = pages(route + "/attempts/1/jobs", "jobs", read=anonymous)
+    producer_success(info, jobs, s)
+    require(digest(folder / "SHA256SUMS") == sums, "staged checksum anchor changed")
+    observe(s, folder, rid, ids)
+    tag_identity(s, anonymous)
+    again = anonymous(route)
+    checks.release_run(again, s)
+    require(checks.complete(again) and again["check_suite_id"] == info["check_suite_id"]
+            and again["workflow_id"] == info["workflow_id"]
+            and digest(folder / "SHA256SUMS") == sums, "producer or local evidence drift")
+    print("Verified original publication and all four attestations. No public binary downloads.")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "step", choices=("gate", "attest", "assemble", "stage", "publish", "observe", "inventory", "verify")
+        "step", choices=("gate", "attest", "assemble", "stage", "publish", "inventory", "verify")
     )
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--commit")
     parser.add_argument("--run-id")
+    parser.add_argument("--release-id")
+    parser.add_argument("--asset-ids-sha256")
+    parser.add_argument("--sums-sha256")
     parser.add_argument("--variant", choices=VARIANTS)
     args = parser.parse_args()
     if args.step == "verify":
         require(all([args.directory, args.tag, args.commit, args.run_id]), "missing independent identity")
-        verify_public(args.directory, args.tag, args.commit, args.run_id)
+        require(args.release_id and args.asset_ids_sha256 and args.sums_sha256, "missing staging evidence")
+        try:
+            verify_public(args.directory, args.tag, args.commit, args.run_id, args.release_id,
+                          args.asset_ids_sha256, args.sums_sha256)
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            print("UNVERIFIED: stop promotion and reconcile the same attempt read-only", file=sys.stderr)
+            raise
         return
     if args.step == "inventory":
         versions()
@@ -820,13 +885,15 @@ def main():
     folder = fetch(base, "final", inventory() | {"SHA256SUMS"}, s, items)
     verify_sums(folder)
     check_proof(folder, loads((folder / record_name()).read_bytes()), s)
+    require(context() == s, "pre-write promotion identity changed")
     if args.step == "stage":
         rid, ids = draft(s, folder)
         output("rid", rid)
         output("ids", ids)
+        print("Preserve independent staging record", s["run"], s["commit"], s["tree"],
+              rid, ids, digest(folder / "SHA256SUMS"))
     else:
-        func = publish if args.step == "publish" else observe
-        func(s, folder, os.environ["DRAFT_ID"], os.environ["ASSET_IDS"])
+        publish(s, folder, os.environ["DRAFT_ID"], os.environ["ASSET_IDS"])
 
 
 if __name__ == "__main__":

@@ -67,7 +67,8 @@ def contracts():
     v = r.versions()
     configuration((r.ROOT / "scripts/release/signpath.xml").read_text(), "refs/tags/v" + v)
     r.notes()
-    for name in (r.WORKFLOW, ".github/workflows/windows-agent-smoke.yml"):
+    for name in (r.WORKFLOW, ".github/workflows/windows-agent-smoke.yml",
+                 ".github/workflows/release-validation.yml"):
         text = (r.ROOT / name).read_text()
         uses = re.findall(r"(?m)^\s*(?:- )?uses: (\S+)", text)
         r.require(
@@ -98,11 +99,35 @@ def contracts():
     return v
 
 
+UNTRACKED = (
+    ".gitattributes",
+    ".github/workflows/release.yml",
+    "crates/agent/build.rs",
+    "crates/agent/build",
+    "crates/agent/tests",
+    "scripts/windows",
+    "scripts/release",
+    "docs/windows",
+    "docs/PRIVACY.md",
+    "docs/CODE_SIGNING.md",
+    "docs/releases",
+    ".github/workflows/release-validation.yml",
+    "apps/engine/src/dns_privacy.rs",
+)
+
+
+def snapshot_base(candidate):
+    # Freeze this release's source only while that version is the candidate.
+    return "v0.8.1" if candidate == "0.8.2" else None
+
+
 def manifest(tag):
     version = r.version()
     path = f"docs/releases/v{version}/SIGNPATH.md"
     r.require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag), "expected baseline tag")
     base = r.git("rev-parse", "--verify", "refs/tags/" + tag + "^{commit}")
+    if version == "0.8.2":
+        r.require(tag == snapshot_base(version) and base == r.BASELINE, "moved release baseline")
     tree = r.git("rev-parse", base + "^{tree}")
     changed = set(r.git("diff", "--name-only", base, "--").splitlines())
     new = set(
@@ -111,22 +136,13 @@ def manifest(tag):
             "--others",
             "--exclude-standard",
             "--",
-            ".gitattributes",
-            ".github/workflows/release.yml",
-            "crates/agent/build.rs",
-            "crates/agent/build",
-            "crates/agent/tests",
-            "scripts/windows",
-            "scripts/release",
-            "docs/windows",
-            "docs/PRIVACY.md",
-            "docs/CODE_SIGNING.md",
-            "docs/releases",
+            *UNTRACKED,
         ).splitlines()
     )
     rows = []
     for name in sorted((changed | new) - {path}):
         r.require(re.fullmatch(r"[\w./-]+", name) and ".." not in Path(name).parts, "scope")
+        r.require((r.ROOT / name).resolve() == r.ROOT / name, "linked manifest input")
         rows.append(f"{r.digest(r.ROOT / name)}  {name}\n")
     aggregate = hashlib.sha256("".join(rows).encode()).hexdigest()
     assets = "\n".join(sorted(r.inventory() | {"SHA256SUMS"}))
@@ -151,6 +167,7 @@ def manifest(tag):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--candidate", action="store_true")
     mode.add_argument("--check", metavar="BASE_TAG")
     mode.add_argument("--update", metavar="BASE_TAG")
     args = parser.parse_args()
@@ -161,6 +178,8 @@ def main():
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful() or result.skipped or not result.testsRun:
         raise SystemExit(1)
+    if args.candidate:
+        args.check = snapshot_base(version)
     if args.check or args.update:
         path, block = manifest(args.check or args.update)
         text = path.read_text(encoding="utf-8")

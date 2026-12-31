@@ -34,6 +34,18 @@ class SycopePackageTests(unittest.TestCase):
         self.assertIn(f"v{self.version}".encode(), files["README.md"])
         self.assertNotIn(b"192.168.1.14", b"".join(files.values()))
 
+    def test_extracted_verification_scope(self):
+        files = s.sources(self.version)
+        data = s.archive(files)
+        s.verify(data, files)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            guide = archive.read("trueid-sycope/README.md").decode()
+        for term in (f"trueid-{self.version}-sycope.zip", "SHA256SUMS",
+                     f"trueid-{self.version}-verification.json", "platforms",
+                     "no Sycope attestation or Authenticode signature"):
+            self.assertIn(term, guide)
+        self.assertNotIn("and release provenance", guide)
+
     def test_missing_extra_or_duplicate_dependencies(self):
         pkgs = self.lock["package"]
         self.assertEqual(len(s.wheels(self.lock)), 5)

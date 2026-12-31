@@ -109,7 +109,12 @@ and the optional appliance-dependent event index are disabled by default.
 
 ## Install on a dedicated Linux host
 
-Verify the archive against the published SHA256SUMS and release provenance.
+Compute the SHA-256 of `trueid-{version}-sycope.zip` before extraction.
+Compare it with the entry for that exact filename in `SHA256SUMS` and the
+`platforms` map in `trueid-{version}-verification.json` from the same
+trusted release. Verify the JSON file against its checksum as well.
+These comparisons check byte integrity. There is no Sycope attestation or Authenticode signature.
+The four attestations cover only the Windows executables and their ZIPs.
 Use a private directory and account. From the extracted `trueid-sycope` directory:
 
 ```sh

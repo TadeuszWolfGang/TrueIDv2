@@ -125,7 +125,13 @@ Observed check names on the [v0.8.1 commit](https://github.com/TadeuszWolfGang/T
 include `glibc-compat`, `integration`, `acceptance`, `audit`, `dependency-audit`,
 `windows-agent-smoke`, `windows-web-jwt`, `sast`, `dast`, `container-scan`,
 `sdk-image-scan`, `Analyze (rust)` and `live auth acceptance (producer-only)`.
-A successful push check alone does not establish a required PR check.
+For v0.8.2 also verify `windows-agent-mingw`, `release-contracts`,
+`package-linux-amd64`, `package-linux-arm64`, `package-sycope` and the separate
+CodeQL result. Confirm actual issuing apps, triggers and branch rules.
+Apply the [review and recovery rules](releases/PROCEDURE.md#review-and-recovery-rules)
+to each integration since v0.8.1. The owner must independently verify a
+complete human reviewer roster. Neither repository write access, AI feedback
+nor successful push checks establish independent approval.
 
 See GitHub's [ruleset options](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 and [environment protections](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments).

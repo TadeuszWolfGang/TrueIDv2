@@ -57,26 +57,14 @@ class Rehearsal(unittest.TestCase):
 
     def test_authorized_checks(self):
         commit = self.s["commit"]
-        runs, jobs = [], {}
-        for i, (name, required) in enumerate(r.REQUIRED.items()):
-            runs.append(
-                dict(
-                    id=i,
-                    name=name,
-                    path=".github/workflows/" + name.lower() + ".yml",
-                    head_sha=commit,
-                    head_branch="main",
-                    event="push",
-                    conclusion="success",
-                    head_repository={"full_name": r.REPO},
-                )
-            )
-            jobs[i] = [dict(name=n, head_sha=commit, conclusion="success") for n in required]
+        from scripts.release.test_gate import evidence
+
+        runs, jobs, _, _ = evidence(self.s)
         r.require_checks(runs, commit, jobs.get)
         for bad in (runs[:-1], runs + [{**runs[0], "id": 999, "conclusion": "failure"}]):
             with self.assertRaises(ValueError):
                 r.require_checks(bad, commit, jobs.get)
-        jobs[0][1]["conclusion"] = "skipped"
+        jobs[1][1]["conclusion"] = "skipped"
         with self.assertRaises(ValueError):
             r.require_checks(runs, commit, jobs.get)
 
@@ -242,8 +230,6 @@ class Rehearsal(unittest.TestCase):
                 output.write(transports[route])
             elif route.startswith("actions/"):
                 return transports[route]
-            elif route == "releases?per_page=100":
-                return copy.deepcopy(releases)
             elif route == "releases/17":
                 return copy.deepcopy(releases[0])
             else:
@@ -275,6 +261,7 @@ class Rehearsal(unittest.TestCase):
             return assets[-1]
 
         self.enterContext(patch.object(r, "api", api))
+        self.enterContext(patch.object(r, "list_page", side_effect=lambda path: (copy.deepcopy(releases), False)))
         self.enterContext(patch.object(r, "cli", cli))
         proof = self.enterContext(patch.object(r, "fileproof"))
         work = root / "work"
@@ -295,6 +282,12 @@ class Rehearsal(unittest.TestCase):
             r.draft(s, final)
         with self.assertRaises(ValueError):
             r.publish(s, final, rid, "f" * 64)
+        # No retry after an ambiguous response, even if a fresh read might appear safe.
+        with patch.object(r, "cli", side_effect=TimeoutError) as write:
+            with self.assertRaises(TimeoutError):
+                r.publish(s, final, rid, ids)
+            self.assertEqual(write.call_count, 1)
+        # Separate independent success path on the unchanged synthetic draft.
         r.publish(s, final, rid, ids)
         with self.assertRaises(ValueError):
             r.publish(s, final, rid, ids)
@@ -305,27 +298,73 @@ class Rehearsal(unittest.TestCase):
         ):
             r.observe(s, final, rid, ids)
         self.assertEqual(proof.call_count, 12)
+        # Re-observation is independent of the successful producer. The stage record supplies
+        # the release ID, asset-ID digest and checksum anchor before any untrusted read.
+        from scripts.release.test_gate import producer, producer_jobs
         tag = "v" + r.version()
-        run = dict(
-            id=int(s["run"]),
-            repository=dict(full_name=r.REPO),
-            head_sha=s["commit"],
-            event="workflow_dispatch",
-            head_branch=tag,
-            path=r.WORKFLOW,
-            run_attempt=1,
-            conclusion="success",
-        )
-        with (
-            patch.object(r, "cli", return_value=("gh version " + r.GH).encode()),
-            patch.object(r, "git", side_effect=[s["commit"], s["commit"], "", s["tree"]]),
-            patch.object(r, "anonymous", side_effect=[run, releases[0], releases[0], {"sha": s["commit"]}]),
-            redirect_stdout(io.StringIO()),
-        ):
-            r.verify_public(final, tag, s["commit"], s["run"])
-        with self.assertRaises(ValueError):
-            r.verify_public(final, tag + "-rc", s["commit"], s["run"])
+        run = producer(s)
+        ref = "refs/tags/" + tag
+        anchor = r.digest(final / "SHA256SUMS")
+        tag_id = "c" * 40
+        git = {
+            ("rev-parse", "HEAD"): s["commit"], ("rev-parse", ref + "^{commit}"): s["commit"],
+            ("rev-parse", "--verify", ref): tag_id, ("rev-parse", "HEAD^{tree}"): s["tree"],
+            ("status", "--porcelain", "--untracked-files=all"): "",
+            ("ls-files", "--others", "-i", "--exclude-standard"): "",
+        }
+        reads = {
+            "actions/runs/123": run,
+            "actions/workflows/88": dict(id=88, name=run["name"], path=r.WORKFLOW, state="active"),
+            "git/ref/tags/" + tag: dict(ref=ref, object=dict(type="tag", sha=tag_id)),
+            "git/tags/" + tag_id: dict(sha=tag_id, tag=tag, object=dict(type="commit", sha=s["commit"])),
+            "git/commits/" + s["commit"]: dict(tree=dict(sha=s["tree"])),
+            "actions/runs/123/attempts/1/jobs?per_page=100&page=1":
+                dict(total_count=12, jobs=producer_jobs(s)),
+            "releases/tags/" + tag: releases[0], "commits/" + tag: dict(sha=s["commit"]),
+        }
+
+        def verify(data, expected=ids, digest=anchor, ref=tag, release_id=rid):
+            def read(path):
+                reply = data[path]
+                if isinstance(reply, Exception):
+                    raise reply
+                return copy.deepcopy(reply)
+
+            def version(*args, **kwargs):
+                self.assertEqual(args, ("version",))
+                return ("gh version " + r.GH).encode()
+
+            with (
+                patch.object(r, "cli", version),
+                patch.object(r, "api", side_effect=AssertionError("privileged API")),
+                patch.object(r, "versions", return_value=r.version()),
+                patch.object(r, "git", side_effect=lambda *a: git[a]),
+                patch.object(r, "anonymous", side_effect=read),
+                redirect_stdout(io.StringIO()),
+            ):
+                r.verify_public(final, ref, s["commit"], s["run"], release_id, expected, digest)
+
+        route = "releases/tags/" + tag
+        with self.assertRaises(TimeoutError):
+            verify({**reads, route: TimeoutError()})
+        verify(reads)
         self.assertEqual(proof.call_count, 20)
+        for args in (dict(ref=tag + "-rc"), dict(expected="c" * 64), dict(digest="0" * 64),
+                     dict(release_id="18")):
+            with self.assertRaises(ValueError):
+                verify(reads, **args)
+        for change in (dict(id=333), dict(run_attempt=2), dict(conclusion="failure")):
+            with self.assertRaises(ValueError):
+                verify({**reads, "actions/runs/123": {**run, **change}})
+        for field, altered in (("id", 10000), ("size", 0), ("digest", "sha256:" + "0" * 64)):
+            data = copy.deepcopy(reads)
+            data[route]["assets"][0][field] = altered
+            with self.assertRaises(ValueError):
+                verify(data)
+        with patch.object(r, "fileproof", side_effect=ValueError("unverified subject")):
+            with self.assertRaisesRegex(ValueError, "unverified subject"):
+                verify(reads)
+        self.assertEqual(len(releases), 1)
         with self.assertRaises(ValueError):
             r.windows_check(final, "mingw", {**s, "run": "124"})
         (final / next(iter(r.members("arm64")))).write_bytes(b"other")

@@ -37,6 +37,7 @@ class ReleaseTests(unittest.TestCase):
         s = self.s
         env = dict(
             GITHUB_REPOSITORY=r.REPO,
+            GITHUB_REPOSITORY_ID=str(r.REPO_ID),
             GITHUB_EVENT_NAME="workflow_dispatch",
             GITHUB_REF_PROTECTED="true",
             GITHUB_SHA=s["commit"],
@@ -52,6 +53,7 @@ class ReleaseTests(unittest.TestCase):
         for key, value in dict(
             GITHUB_EVENT_NAME="pull_request_target",
             GITHUB_REPOSITORY="user/copy",
+            GITHUB_REPOSITORY_ID="1",
             GITHUB_REF="refs/heads/main",
             GITHUB_WORKFLOW_REF=s["workflow"] + "-fake",
             GITHUB_REF_PROTECTED="false",

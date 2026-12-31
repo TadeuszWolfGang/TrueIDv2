@@ -1,5 +1,22 @@
 # Deployment Guide
 
+## Reverse DNS before first start or upgrade
+
+Read the [privacy policy](PRIVACY.md#automatic-reverse-dns) before starting
+or restarting the engine. PTR queries can reveal internal addresses to
+configured resolvers and upstream forwarders. Version 0.8.2 defaults to off,
+including on unattended upgrades without a choice. Keep existing secrets.
+Old cache and interval settings do not enable queries.
+
+After checking resolver policy and authorization, set `TRUEID_REVERSE_DNS=true`
+to opt in or `TRUEID_REVERSE_DNS=false` to opt out. Use one entry in the
+project's private `.env` for Docker or `/opt/trueid/.env` for systemd.
+Apply a change to an existing installation with the appropriate command.
+
+- Docker Compose — `unset TRUEID_REVERSE_DNS` to avoid a shell override,
+  then `docker compose up -d --force-recreate engine`.
+- systemd — `systemctl restart trueid-engine.service`.
+
 ## Docker Quick Start
 
 Use Docker Compose, Make, OpenSSL, Python 3 and curl. Start in the repository
@@ -129,6 +146,7 @@ with mode 0700. Keep database and environment files out of the release tree.
 
 ### Update an existing installation
 
+Recheck the [PTR setting](#reverse-dns-before-first-start-or-upgrade).
 Take and verify a backup first. Stop the timer and both writers and let any
 running backup finish. Run the new installer, keeping the existing keys,
 database and account. Compare `/opt/trueid/.env` with

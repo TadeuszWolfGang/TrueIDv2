@@ -57,6 +57,8 @@ if [[ ! -d $package/runtime && -f $package/../Cargo.toml ]]; then
 fi
 cd "$package"
 [[ -s SHA256SUMS && -s runtime/SHA256SUMS ]] || fail "Incomplete package"
+[[ -f runtime/THIRD-PARTY-NOTICES.txt && -s runtime/THIRD-PARTY-NOTICES.txt && -s runtime/LICENSE ]] ||
+    fail "Missing third-party notices"
 invalid=$(find install.sh SHA256SUMS runtime systemd ! -type d ! -type f -print -quit)
 [[ -z $invalid ]] || fail "Unexpected symlink or special file in package"
 for file in "${units[@]}" trueid.env.example; do
@@ -144,6 +146,12 @@ systemctl daemon-reload
 publishing=0 release=
 cat <<'HELP'
 TrueID installed. Services have not been started.
+Privacy before starting or restarting: automatic PTR queries can disclose
+internal IPs to configured DNS resolvers and upstream forwarders.
+Read https://github.com/TadeuszWolfGang/TrueIDv2/blob/v0.8.2/docs/PRIVACY.md
+In /opt/trueid/.env set TRUEID_REVERSE_DNS=true only after approval or false
+to disable. Missing or invalid settings mean off, including on upgrade.
+Restart trueid-engine.service after changing this setting.
 1. For a new installation run /opt/trueid/current/scripts/generate-secrets.sh privately.
 2. Edit /opt/trueid/.env. Match RADIUS_SECRET with the accounting device.
 3. systemctl start trueid-check.service

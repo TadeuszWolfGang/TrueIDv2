@@ -44,27 +44,100 @@ class LinuxTests(unittest.TestCase):
                     ["docker", "image", "load"], input=b"verified image", check=True, timeout=300
                 )
 
-    def test_installer(self):
+    def test_notices_required_even_if_both_manifests_are_replaced(self):
         files = p.installer_sources()
         files.update({"runtime/bin/" + n: b"binary" for n in p.BINS})
+        for replacement in (None, b"unrelated attribution"):
+            if replacement is not None:
+                files["runtime/THIRD-PARTY-NOTICES.txt"] = replacement
+            files["runtime/SHA256SUMS"] = p.installer_sums(files, "runtime/")
+            files["SHA256SUMS"] = p.installer_sums(files, "")
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                p.verify_installer(files, "arm64")
+
+    def test_installer(self):
+        catalog = b"component A\nlicense text\nNOTICE\n"
+        self.enterContext(patch.object(p.notices, "CATALOG", hashlib.sha256(catalog).hexdigest()))
+        files = p.installer_sources()
+        files.update({"runtime/bin/" + n: b"binary" for n in p.BINS})
+        prefix = p.notices.header("arm64", {name: b"binary" for name in p.BINS})
+        files[p.NOTICE] = prefix + catalog
         files["runtime/SHA256SUMS"] = p.installer_sums(files, "runtime/")
         files["SHA256SUMS"] = p.installer_sums(files, "")
-        p.verify_installer(files)
+        p.verify_installer(files, "arm64")
+        with self.assertRaises(ValueError):
+            p.verify_installer(files, "amd64")
+        for changed in (catalog + catalog, catalog[12:], catalog[:-8], catalog.replace(b"A", b"B")):
+            altered = {**files, p.NOTICE: prefix + changed}
+            altered["runtime/SHA256SUMS"] = p.installer_sums(altered, "runtime/")
+            altered["SHA256SUMS"] = p.installer_sums(altered, "")
+            with self.assertRaisesRegex(ValueError, "Linux inventory"):
+                p.verify_installer(altered, "arm64")
         for n in (
             "install.sh",
+            p.NOTICE,
             "runtime/bin/trueid-engine",
             "runtime/SHA256SUMS",
             "SHA256SUMS",
             "runtime/extra",
         ):
             with self.subTest(n=n), self.assertRaises(ValueError):
-                p.verify_installer({**files, n: b"changed"})
+                p.verify_installer({**files, n: b"changed"}, "arm64")
         with self.assertRaises(ValueError):
-            p.verify_installer({k: v for k, v in files.items() if k != "install.sh"})
+            p.verify_installer({k: v for k, v in files.items() if k != "install.sh"}, "arm64")
         files["install.sh"] = b"changed"
         files["SHA256SUMS"] = p.installer_sums(files, "")
         with self.assertRaises(ValueError):
-            p.verify_installer(files)
+            p.verify_installer(files, "arm64")
+
+    def test_os_licenses(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            entries = []
+            for n in ("libc6", "libgcc-s1", "tzdata", "ca-certificates", "base-files"):
+                (folder / n).mkdir()
+                (folder / n / "copyright").write_bytes(b"fixture")
+                entries.append(f"Package: {n}\nVersion: 1.0".encode())
+            data = b"\n\n".join(entries)
+            common = folder / "common"
+            common.mkdir()
+            (common / "MIT").write_bytes(b"fixture")
+            names = ["usr/share/doc/" + n.name + "/copyright" for n in folder.iterdir() if n != common]
+            names.append("usr/share/common-licenses/MIT")
+            digest = hashlib.sha256(b"fixture").hexdigest()
+            expected = "".join(name + "\n" + digest + "\n" for name in sorted(names)).encode()
+            self.enterContext(patch.object(p, "OS_LICENSES", hashlib.sha256(expected).hexdigest()))
+            self.assertEqual(p.os_notices(data, folder, common).count(b"fixture"), 5)
+            for invalid in (entries[:-1], entries + [entries[0]], [entries[1]] + entries[1:]):
+                with self.assertRaises(ValueError):
+                    p.os_notices(b"\n\n".join(invalid), folder, common)
+            for path in (folder / "libc6" / "copyright", common / "MIT"):
+                for bad in (b"", b"substitution"):
+                    path.write_bytes(bad)
+                    with self.assertRaises(ValueError):
+                        p.os_notices(data, folder, common)
+                path.write_bytes(b"fixture")
+
+    def test_compiler_evidence(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            binary = folder / "trueid"
+            binary.write_bytes(b"release")
+            row = dict(reason="compiler-artifact", package_id="id", features=["tls"],
+                       target={"name": "trueid", "kind": ["bin"]}, profile={"test": False},
+                       executable=str(binary))
+            finish = dict(reason="build-finished", success=True)
+
+            def read(rows):
+                path = folder / "build"
+                path.write_bytes(b"\n".join(json.dumps(item).encode() for item in rows))
+                return p.notices.compiled(path, {"id": ("cli", "1")}, {"trueid"}, folder)
+
+            self.assertEqual(read([row, finish]), {("cli", "1"): {"tls"}})
+            for invalid in ([row], [finish], [row, row, finish],
+                            [dict(row, profile={"test": True}), finish]):
+                with self.assertRaises(ValueError):
+                    read(invalid)
 
     def test_image_identity(self):
         files = {}

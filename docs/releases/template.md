@@ -17,4 +17,6 @@ The Windows packages include PE version information, license notices and install
 
 Check [SHA256SUMS](@REPO@/releases/download/v@VERSION@/SHA256SUMS) with `Get-FileHash -Algorithm SHA256` or `sha256sum --ignore-missing -c SHA256SUMS`. Verify the Windows archive and extracted binary using the [release procedure](@REPO@/blob/v@VERSION@/docs/releases/PROCEDURE.md). Each Windows package has an accompanying receipt and CycloneDX SBOM. The verification JSON contains the attestation bundles.
 
+The Linux archives include third-party notices. Before first start or upgrade, review DNS forwarding. Automatic server PTR enrichment now defaults to off, including on existing deployments without an explicit choice. Set `TRUEID_REVERSE_DNS=true` only with authorization. Recreate the engine container or restart the systemd engine after changes. For Sycope compare the ZIP to SHA256SUMS and the verification JSON's platforms map. Only Windows has build attestations.
+
 Back up the configuration, keys and database before upgrading. Stop the agent before replacing its executable. Preserve its queue and configuration. If verification or upgrade fails, stop and restore the previous verified binaries and compatible data snapshot. Follow the [deployment guide](@REPO@/blob/v@VERSION@/docs/DEPLOYMENT.md).

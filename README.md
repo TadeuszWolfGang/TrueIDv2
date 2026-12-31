@@ -54,6 +54,13 @@ build — no version drift, no "works on my machine" failures.
 
 ## Quick Start
 
+[Automatic reverse DNS](docs/PRIVACY.md#automatic-reverse-dns) is off by default
+on new installations and upgrades without a recorded choice. PTR requests
+can disclose internal addresses to DNS resolvers and upstream forwarders.
+Review the [installation settings](docs/DEPLOYMENT.md#reverse-dns-before-first-start-or-upgrade)
+before startup. For direct Cargo execution, only an explicit process setting
+such as `TRUEID_REVERSE_DNS=true make engine` enables it.
+
 For a Linux server, build a standalone package with `make package-systemd` and
 follow the [systemd installation guide](docs/DEPLOYMENT.md#systemd-installation).
 Only the archive is needed on the server. For [Docker](#quick-start-docker)

@@ -2,6 +2,21 @@
 
 The server, dashboard, CLI, migrations, service units and maintenance tools are ready to install on a single Linux host. The commands below target Debian 13. No Rust toolchain or Docker is required.
 
+## Privacy before starting or upgrading
+
+Read the [privacy policy](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/PRIVACY.md).
+Automatic reverse DNS (PTR) can disclose internal IP addresses to configured
+resolvers and upstream forwarders. Check authorization and forwarding first.
+Set `TRUEID_REVERSE_DNS=true` to opt in or `TRUEID_REVERSE_DNS=false` to opt out.
+The default is off, including on upgrades without a choice. Preserve existing
+keys and settings. Cached data remains subject to retention.
+Use the root-only `/opt/trueid/.env` file. After a change, run
+`systemctl restart trueid-engine.service`. The installer preserves an
+existing file and does not start the service.
+
+Third-party notices are in `runtime/THIRD-PARTY-NOTICES.txt`, retained under
+`/opt/trueid/current/` with the TrueID license and covered by the runtime checksums.
+
 ## New installation
 
 Check the archive against the published SHA256SUMS. In a private terminal, change into the extracted `trueid-systemd` directory. As root on Debian, run the following commands.
