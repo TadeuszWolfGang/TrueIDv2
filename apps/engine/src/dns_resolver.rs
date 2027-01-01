@@ -39,11 +39,18 @@ struct CycleStats {
     changed: usize,
 }
 
-/// Starts background DNS resolver loop with periodic cycles.
-///
-/// Parameters: `db` - shared database handle.
-/// Returns: nothing; spawns detached Tokio task.
-pub fn start_dns_resolver(db: Arc<Db>) {
+/// Capture explicit process-level consent once, before dotenv discovery.
+/// Only the literal "true" opts in, including on upgrades with old cache settings.
+pub fn automatic_ptr_enabled() -> bool {
+    std::env::var("TRUEID_REVERSE_DNS").is_ok_and(|value| value == "true")
+}
+
+/// Do not construct a resolver or schedule even a warm-up without consent.
+pub fn start_dns_resolver(db: Arc<Db>, enabled: bool) {
+    if !enabled {
+        info!("Automatic reverse DNS is off");
+        return;
+    }
     tokio::spawn(async move {
         // Warm-up delay to avoid DNS burst right after process startup.
         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -575,3 +582,7 @@ mod tests {
         assert_eq!(resolve_count, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "dns_privacy.rs"]
+mod privacy;

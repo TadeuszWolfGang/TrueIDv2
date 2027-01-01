@@ -4,6 +4,55 @@ Upgrade the engine before the agents. Use an isolated Windows Server, synthetic
 accounts and an mTLS-enabled test engine. Older engines may reject the new
 `raw_user` and `dhcp_audit` fields.
 
+## Installation and rollback
+
+1. Select one Windows x64 build (MSVC or MinGW) from
+   [GitHub Releases](https://github.com/TadeuszWolfGang/TrueIDv2/releases).
+   Verify the ZIP and EXE hashes and source evidence using the
+   [Code signing policy](CODE_SIGNING.md). The unsigned 0.8.2 EXE should
+   report `NotSigned`, product `TrueID`, file and product version `0.8.2.0`,
+   original filename `net-identity-agent.exe` and CLI version `0.8.2`.
+   Stop if the distribution or your organization's policy disagrees.
+2. Check the actual DLL imports for the chosen build and test in a clean
+   Windows environment. When required by the MSVC imports, obtain the
+   [supported x64 Visual C++ runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
+   from Microsoft. Do not copy random DLLs or rely on a developer PATH.
+   MinGW must run without a separate MSYS2 toolchain.
+3. Read the [Privacy policy](PRIVACY.md). Before any service change, confirm
+   authorization for **LocalSystem**, automatic startup and sending AD or
+   DHCP records to the configured engine. Use a protected directory such
+   as `C:\TrueID`. Limit write access to the EXE, parent directory, absolute
+   configuration, queue, certificates and keys to administrators and the
+   service account. Avoid network shares. Set up [mutual TLS](INTEGRATION_GUIDE.md#34-generate-tls-certificates)
+   and check that only the approved engine is reachable on the selected ports.
+4. Check for any existing service, including its binary path and account.
+   Never replace an unrelated service. On a new installation use the
+   [service procedure](INTEGRATION_GUIDE.md#311-install-as-a-windows-service)
+   from an elevated terminal. Installation registers the current executable
+   without starting it immediately. Confirm service state, a heartbeat and
+   fresh synthetic observations in the engine after starting.
+5. To upgrade your own installation, record the old service configuration,
+   verify the replacement and schedule downtime. Allow pending records to
+   drain first. Stop the service and verify both wrapper and child have
+   exited. Preserve the previous EXE, configuration, keys and a consistent
+   offline backup of the queue including sidecars. Keep the queue path
+   stable and its pending capacity sufficient. Replace the EXE at the
+   registered path, start and verify again. Changing variant does not
+   create a second service.
+6. For rollback, stop the failed replacement and preserve the current
+   queue. Restore the verified prior executable and compatible settings
+   only if they can safely read this queue and talk to the engine. Otherwise
+   keep the service stopped and reconcile events with the operator before
+   recovery. Restoring an old queue over new observations can lose or replay
+   data. Never make two instances share a queue.
+7. To disable collection, stop foreground instances and run
+   `Stop-Service TrueIDAgent` then `Set-Service TrueIDAgent -StartupType Disabled`.
+   To remove your verified installation, run
+   `.\net-identity-agent.exe --config C:\TrueID\config.toml uninstall` after
+   stopping. Confirm removal once service handles close. Files, credentials,
+   logs and queue data remain. Follow the [cleanup guidance](PRIVACY.md#limit-collection-and-remove-the-service)
+   before removing files or revoking the agent credential.
+
 ## Select the source
 
 On the Windows Server 2025 lab host, assignments and releases appeared as codes

@@ -92,6 +92,8 @@ def exercise(source, lab):
         if bool(result.returncode) != bool(error) or error not in result.stderr:
             raise AssertionError((fault, error, result))
         assert not list(root.glob(".trueid-update.*")) and not list(units.glob(".trueid-update.*"))
+        if not error:
+            assert "TRUEID_REVERSE_DNS=true" in result.stdout and "PRIVACY.md" in result.stdout
         return log.read_text().splitlines()
 
     for name in (*UNITS, "trueid.env.example"):
@@ -99,7 +101,12 @@ def exercise(source, lab):
         path.rename(lab / "held")
         run(error=f"Missing or empty {name}")
         (lab / "held").rename(path)
+    notices = package / "runtime/THIRD-PARTY-NOTICES.txt"
+    notices.rename(lab / "held")
+    run(error="Missing third-party notices")
+    (lab / "held").rename(notices)
     for name, message in (("systemd/trueid-engine.service", "Package"),
+                          ("runtime/THIRD-PARTY-NOTICES.txt", "Runtime"),
                           ("runtime/oui.csv", "Runtime"), ("SHA256SUMS", "Package")):
         path = package / name
         original = path.read_bytes()
@@ -119,6 +126,7 @@ def exercise(source, lab):
     assert not list((root / "releases").iterdir())
 
     run()
+    assert "TRUEID_REVERSE_DNS=false" in (root / ".env").read_text().splitlines()
     previous = os.readlink(current)
     for name in UNITS:
         assert (units / name).read_bytes() == (package / "systemd" / name).read_bytes()
@@ -147,7 +155,13 @@ def exercise(source, lab):
     assert (root / "data/net-identity.db").read_bytes() == b"existing data"
     for name in UNITS:
         assert (units / name).read_bytes() == (package / "systemd" / name).read_bytes()
-    print("PASS package integrity, timer guard, fresh install, unit and reload rollback, retry")
+    for choice in ("", "TRUEID_REVERSE_DNS=true", "TRUEID_REVERSE_DNS=false", "TRUEID_REVERSE_DNS=typo"):
+        config = "JWT_SECRET=synthetic-preserved\n" + choice + "\n"
+        (root / ".env").write_text(config)
+        run()
+        assert (root / ".env").read_text() == config
+        assert (root / "data/net-identity.db").read_bytes() == b"existing data"
+    print("PASS package integrity, timer guard, fresh install, rollback, retry and PTR choices")
 
 
 if __name__ == "__main__":

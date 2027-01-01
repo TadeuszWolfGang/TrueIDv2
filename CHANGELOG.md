@@ -3,6 +3,19 @@
 All notable changes to TrueID are documented here.  
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [0.8.2] — Unreleased
+
+### Server privacy and packaging
+
+- Automatic reverse DNS is off by default, including upgrades with no recorded choice. Existing cached data and credentials remain in place. Review [DNS disclosure](docs/PRIVACY.md#automatic-reverse-dns) before opting in with `TRUEID_REVERSE_DNS=true`.
+- Include Linux redistribution notices and clarify the Sycope ZIP integrity checks. Validate release packages on pull requests and main, review the complete release range and verify public metadata separately after publication.
+
+### Windows release engineering
+
+- Add Windows x64 MSVC and MinGW version resources, dependency inventories, third-party notices, runtime checks and a pre-installation service warning.
+- Prepare an explicitly unsigned tag-only release path with separate provenance verification, protected staging and publication. Package Linux and Sycope alongside both Windows builds.
+- Document data collection, removal, approval requirements and verification. Correct the OpenAPI license label to match the MIT license. No change to the event protocol or database schema.
+
 ## [0.8.1] — 2026-12-29
 
 ### Fixed

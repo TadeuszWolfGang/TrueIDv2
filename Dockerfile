@@ -52,12 +52,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 
 COPY . .
 
+ARG TARGETARCH
+# Cache mounts can be evicted separately from the fetch layer. Refresh the
+# locked inputs in this step before frozen metadata reads the entire workspace.
 # Build web separately so the engine's rustls ring provider is not unified into it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     set -eux; \
-    cargo build --release --locked -p trueid-engine -p trueid-cli --bin trueid-engine --bin trueid --bin trueid-probe --bin trueid-key; \
-    cargo build --release --locked -p trueid-web --bin trueid-web; \
+    cargo fetch --locked; \
+    cargo build --release --locked --message-format=json-render-diagnostics -p trueid-engine -p trueid-cli --bin trueid-engine --bin trueid --bin trueid-probe --bin trueid-key > /tmp/server.jsonl; \
+    cargo build --release --locked --message-format=json-render-diagnostics -p trueid-web --bin trueid-web > /tmp/web.jsonl; \
     for binary in trueid-engine trueid-web trueid trueid-probe trueid-key; do \
         max_glibc="$(strings "/src/target/release/$binary" | grep -o 'GLIBC_[0-9.]\+' | sort -Vu | tail -n 1)"; \
         echo "Detected max required glibc for $binary: $max_glibc"; \
@@ -70,6 +74,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cp /src/target/release/trueid-probe /out/trueid-probe; \
     cp /src/target/release/trueid-key /out/trueid-key; \
     cp /src/target/release/trueid-web /out/trueid-web; \
+    python3 -IB scripts/release/linux_notices.py /out --target-arch "$TARGETARCH" --records /tmp > /out/THIRD-PARTY-NOTICES.txt; \
     if [ -f /src/data/oui.csv ]; then cp /src/data/oui.csv /out/oui.csv; else : > /out/oui.csv; fi
 
 # Offline key rotation runs as the host UID. A private checkout (umask 077)
@@ -77,13 +82,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 RUN mkdir -p /runtime-root/usr/local/bin /runtime-root/app/data /runtime-root/app/tls \
     && cp /out/trueid-engine /runtime-root/usr/local/bin/trueid-engine \
     && cp /out/trueid /runtime-root/usr/local/bin/trueid \
-    && cp /src/target/release/trueid-probe /runtime-root/usr/local/bin/trueid-probe \
-    && cp /src/target/release/trueid-key /runtime-root/usr/local/bin/trueid-key \
+    && cp /out/trueid-probe /runtime-root/usr/local/bin/trueid-probe \
+    && cp /out/trueid-key /runtime-root/usr/local/bin/trueid-key \
     && cp /out/trueid-web /runtime-root/usr/local/bin/trueid-web \
     && cp -R /src/crates/common/migrations /runtime-root/app/migrations \
     && chmod 0755 /runtime-root/usr/local/bin/* /runtime-root/app/migrations \
     && chmod 0644 /runtime-root/app/migrations/*.sql \
     && cp -R /src/apps/web/assets /runtime-root/app/assets \
+    && install -Dm644 /out/THIRD-PARTY-NOTICES.txt /runtime-root/usr/share/doc/trueid/THIRD-PARTY-NOTICES.txt \
+    && install -m644 /src/LICENSE /runtime-root/usr/share/doc/trueid/LICENSE \
     && cp /out/oui.csv /runtime-root/app/oui.csv
 
 # Export a standalone Linux installation with the same separately built binaries.
@@ -91,7 +98,7 @@ FROM builder AS systemd-bundle
 ARG TARGETARCH
 RUN ./scripts/package-systemd.sh /out /tmp/trueid-systemd \
     && mkdir /export \
-    && tar -C /tmp -czf "/export/trueid-systemd-linux-${TARGETARCH}.tar.gz" trueid-systemd
+    && tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /tmp -czf "/export/trueid-systemd-linux-${TARGETARCH}.tar.gz" trueid-systemd
 
 FROM scratch AS systemd-package
 COPY --from=systemd-bundle /export/ /
@@ -129,6 +136,7 @@ install -d -m 1777 "$root/tmp"
 
 # Preserve the package versions and licences for every slice in the final image.
 for pkg in base-files libc6 libgcc-s1 ca-certificates tzdata; do
+    test -s "/usr/share/doc/$pkg/copyright"
     dpkg-query -s "$pkg"
     echo
     install -Dm644 "/usr/share/doc/$pkg/copyright" "$root/usr/share/doc/$pkg/copyright"

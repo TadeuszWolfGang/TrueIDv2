@@ -5,7 +5,7 @@ Thanks for your interest in contributing! This document covers the basics.
 ## Getting Started
 
 ```bash
-git clone <repo-url> && cd TrueID
+git clone https://github.com/TadeuszWolfGang/TrueIDv2.git && cd TrueIDv2
 make setup
 make test
 make test-integration
@@ -47,6 +47,30 @@ by dev containers — test them via `docker compose up` with published ports.
 4. **Lint** — run `make lint`. CI uses the same Make target.
 5. **Commit** — use clear, descriptive commit messages.
 6. **PR** — open a pull request against `main`.
+
+## Release contributions
+
+Use the [Code signing policy](docs/CODE_SIGNING.md) for Authors, Reviewers
+and Approvers. A trusted team member must review non-committer changes.
+Call out changes to build scripts, toolchains, dependency locks, CI permissions,
+packaging and artifact checks in your PR. Review the scripts and the exact
+source revision that will run. Never send secrets to a PR job. For signing,
+all team members must use MFA on GitHub and SignPath. Every request needs a
+trusted human's manual approval. The Windows builds remain **unsigned**.
+
+Keep the Rust workspace and its release version coordinated. Keep Linux,
+Windows x64 (MSVC and MinGW) and Sycope in one release. Run
+`make release-rehearsal` in addition to the applicable tests below, record
+which checks actually ran and report any unavailable platforms. A local
+rehearsal cannot establish hosted build origin. Run Windows lifecycle
+tests on a disposable native host with no existing TrueIDAgent service.
+Never use a production queue, key or identity in a test.
+
+For changes to collection, storage or outbound connections, update the
+[Privacy policy](docs/PRIVACY.md), warnings and removal instructions. Identify
+any new recipient, installation-time disclosures and controls before release.
+Check licenses and notices for all included code and data. Report security
+issues privately as described in [SECURITY.md](SECURITY.md).
 
 ## Code Style
 

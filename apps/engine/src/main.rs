@@ -274,6 +274,9 @@ fn start_janitor(db: Arc<Db>) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let start_time = std::time::Instant::now();
+    // Only the explicit process environment may opt in. A discovered .env
+    // (including a parent directory or partially parsed file) cannot do so.
+    let automatic_ptr = dns_resolver::automatic_ptr_enabled();
     dotenvy::dotenv().ok();
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
@@ -527,7 +530,7 @@ async fn main() -> Result<()> {
         vpn_adapters::run_vpn_listener(vpn_syslog_addr, vpn_sender.clone(), bound)
     });
     start_janitor(db.clone());
-    dns_resolver::start_dns_resolver(db.clone());
+    dns_resolver::start_dns_resolver(db.clone(), automatic_ptr);
     snmp_poller::start_snmp_poller(db.clone());
     firewall_push::start_firewall_push(db.clone());
     report_generator::start_report_generator(db.clone());

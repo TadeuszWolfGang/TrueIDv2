@@ -10,6 +10,17 @@ mkdir -p "$runtime"/{bin,scripts} "$dest/systemd"
 for name in trueid-engine trueid-web trueid trueid-probe trueid-key; do
     install -m 0755 "$bin/$name" "$runtime/bin/"
 done
+install -m 0644 LICENSE "$runtime/"
+if [[ "$bin" == "/out" ]]; then
+    # The Docker build verifies both compiler transcripts before staging.
+    [[ -s "$bin/THIRD-PARTY-NOTICES.txt" ]]
+    install -m 0644 "$bin/THIRD-PARTY-NOTICES.txt" "$runtime/"
+else
+    # Native Cargo source installation. Resolve the same frozen production
+    # graph locally, without fetching or modifying a release artifact.
+    python3 -IB scripts/release/linux_notices.py "$bin" --target-arch "$(dpkg --print-architecture)" \
+        > "$runtime/THIRD-PARTY-NOTICES.txt"
+fi
 install -m 0755 scripts/{backup,restore,check-systemd,generate-secrets}.sh "$runtime/scripts/"
 install -m 0755 scripts/install.sh "$dest/"
 for file in trueid-{check,engine,web,backup}.service trueid-backup.timer trueid.env.example; do

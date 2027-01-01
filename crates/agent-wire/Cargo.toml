@@ -1,6 +1,6 @@
 [package]
 name = "trueid-agent-wire"
-version = "0.8.1"
+version = "0.8.2"
 license.workspace = true
 edition.workspace = true
 

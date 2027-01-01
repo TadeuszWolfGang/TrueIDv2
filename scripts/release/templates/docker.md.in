@@ -1,0 +1,49 @@
+# TrueID v@VERSION@ · Docker for Linux @ARCH@
+
+The included image `trueid:@VERSION@-@ARCH@` contains the engine, dashboard and CLI. Use Docker Compose 2.24.4 or newer. The base stack needs no image download or source build. The optional Traefik and database maintenance profiles use additional images.
+
+## Privacy before starting or upgrading
+
+Read the [privacy policy](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/PRIVACY.md).
+Automatic reverse DNS (PTR) can disclose internal IP addresses to configured
+resolvers and upstream forwarders. Check authorization and forwarding first.
+Set `TRUEID_REVERSE_DNS=true` to opt in or `TRUEID_REVERSE_DNS=false` to opt out.
+The default is off, including on upgrades without a choice. Preserve existing
+keys and settings. Cached data remains subject to retention.
+Use the project `.env`. An exported shell value takes precedence, so run
+`unset TRUEID_REVERSE_DNS` before using the file. Apply changes with
+`docker compose up -d --no-build --pull never --force-recreate engine`.
+A plain container restart keeps the old value.
+
+Keep `THIRD-PARTY-NOTICES.txt` with the archive. The image retains the application
+notices in `/usr/share/doc/trueid/` and Ubuntu notices in `/usr/share/doc/<package>/copyright`.
+
+## Fresh installation
+
+Verify the archive against the published SHA256SUMS. Work in a private directory on the Docker host. From the extracted `trueid-docker` directory, use Bash and OpenSSL.
+
+```bash
+docker image load -i image.tar
+(umask 077; set -C; bash scripts/generate-secrets.sh > .env)
+```
+
+Set `RADIUS_SECRET` in `.env` to the same value as on the accounting device. Keep the file private and back up the keys. Before starting, restrict access to inbound UDP ports 1813, 5514, 5516 and 5518 to the intended senders. Use `.env.example` as a reference for optional settings.
+
+```bash
+docker compose up -d --no-build --pull never --wait --wait-timeout 120
+docker compose ps
+```
+
+Open http://127.0.0.1:3000 locally. Sign in as `admin` with `TRUEID_ADMIN_PASS` from `.env`. Change the password, clear that bootstrap value in `.env` and recreate web. Use the [HTTPS profiles](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/DEPLOYMENT.md#compose-network-profiles) before enabling remote access. The Windows agent requires the separate [mTLS overlay](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/DEPLOYMENT.md#agent-mtls-engine-listeners) and your own certificates.
+
+## Upgrades and backups
+
+Keep the existing project name, data volume, environment, keys and overlays. Verify a backup and stop ingestion first. Never regenerate credentials for an existing database. Upgrade engine and web together, wait for the engine migrations and then upgrade any agents. For packaged images, load `image.tar` instead of running the source build step.
+
+The included Makefile provides `docker-up`, `docker-down`, `docker-status`, `docker-logs`, `docker-backup`, `docker-restore` and `docker-rotate-key`. The helpers use Python 3.9 or newer. Follow [backup and recovery](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/DEPLOYMENT.md#backup-and-restore) and [key rotation](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/KEY_ROTATION.md) before maintenance.
+
+[Source](https://github.com/TadeuszWolfGang/TrueIDv2/tree/v@VERSION@) · [Deployment guide](https://github.com/TadeuszWolfGang/TrueIDv2/blob/v@VERSION@/docs/DEPLOYMENT.md)
+
+### Before upgrading OIDC installations to @VERSION@
+
+Check your role mapping before the upgrade and keep a working local administrator account. Use a single JSON object with unique nonblank group names and role values of Admin, Operator or Viewer. The limit is 65,536 UTF-8 bytes. Use `{}` when no groups are mapped. Invalid mappings with a configured role claim block OIDC login until corrected.
