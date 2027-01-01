@@ -77,7 +77,8 @@ def digest(path):
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+    timeout = read_timeout(120) if READ_DEADLINE.get() is not None else None
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True, timeout=timeout).strip()
 
 
 def toml(p):
@@ -151,6 +152,30 @@ def peel(obj, read_tag):
 
 
 READ_DEADLINE = ContextVar("check_deadline", default=None)
+WRITE_LEASE = ContextVar("owner_policy_lease", default=None)
+_WRITE_GRANT = ContextVar("release_write_grant", default=None)
+PROOF_JOBS = ("proof-msvc", "proof-mingw")
+# actions/attest runs after this gate and is outside cli()'s write lease.
+# Keep one minute past the configured job cap so both later attest steps still
+# have remaining > 1 if runner cancellation lags timeout-minutes.
+ATTEST_SAFETY_SECONDS = 60
+
+
+def attest_lease_limit():
+    """Seconds a proof lease must strictly exceed: configured timeout plus safety."""
+    text = (ROOT / WORKFLOW).read_text(encoding="utf-8")
+    require("\njobs:\n" in text, "proof job timeout drifted")
+    jobs = text.split("\njobs:\n", 1)[1]
+    parts = re.split(r"^  ([a-z0-9-]+):\n", jobs, flags=re.M)
+    bodies = dict(zip(parts[1::2], parts[2::2]))
+    limits = []
+    for name in PROOF_JOBS:
+        require(name in bodies, "proof job timeout drifted")
+        found = re.findall(r"^    timeout-minutes: ([1-9][0-9]*)$", bodies[name], re.M)
+        require(found == ["20"], "proof job timeout drifted")
+        limits.append(int(found[0]) * 60 + ATTEST_SAFETY_SECONDS)
+    require(limits[0] == limits[1], "proof job timeout drifted")
+    return limits[0]
 
 
 def read_timeout(limit):
@@ -162,9 +187,74 @@ def read_timeout(limit):
     return min(limit, remaining)
 
 
+def _cli_read(args):
+    repo = "repos/" + REPO
+    owner = "users/" + REPO.split("/")[0]
+    match args:
+        case ("version",):
+            return True
+        case ("attestation", "verify", file, "--repo", project, "--signer-workflow", workflow,
+              "--source-ref", ref, "--source-digest", commit, "--signer-digest", signer,
+              "--predicate-type", predicate, "--deny-self-hosted-runners", "--format", "json", *bundle):
+            return (
+                file and not file.startswith("-") and project == REPO and workflow == REPO + "/" + WORKFLOW
+                and ref.startswith("refs/tags/v") and re.fullmatch("[0-9a-f]{40}", commit)
+                and signer == commit and predicate == PREDICATE
+                and (not bundle or (len(bundle) == 2 and bundle[0] == "--bundle" and not bundle[1].startswith("-")))
+            )
+        case ("api", "--include", "-H", "Cache-Control: no-cache", target):
+            return target == repo
+        case ("api", target) | ("api", "--include", target):
+            if target in ("user", owner, owner + "/ssh_signing_keys?per_page=100"):
+                return True
+            param = r"[a-z_]+=[A-Za-z0-9._/-]+"
+            return re.fullmatch(re.escape(repo) + rf"(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*(?:\?{param}(?:&{param})*)?", target)
+    return False
+
+
+def _cli_write(args, stdin, lease):
+    run, job, _, _, commit, tag, rid = lease
+    source = (run, commit, "refs/tags/" + tag)
+    grant = _WRITE_GRANT.get()
+    releases = "repos/" + REPO + "/releases"
+    match args:
+        case ("POST", target, "--input", "-"):
+            return (job == "stage" and grant is None and target == releases and type(stdin) is bytes
+                    and stdin == _draft_payload(tag, commit, *notes()))
+        case ("POST", target, "-H", "Content-Type: application/octet-stream", "--input", path):
+            if job != "stage" or stdin is not None or not grant:
+                return False
+            expected_source, draft_id, asset = grant
+            return (source == expected_source and asset is not None and path == str(asset)
+                    and target == f"https://uploads.github.com/{releases}/{draft_id}/assets?name={asset.name}")
+        case ("PATCH", target, "-F", "draft=false", "-F", "prerelease=false", "-f", "make_latest=true"):
+            return (job == "publish" and stdin is None and grant == (source, rid, None)
+                    and rid == os.getenv("DRAFT_ID") and target == releases + "/" + rid)
+    return False
+
+
 def cli(*args, json_output=True, output=None, stdin=None):
     cmd = ["gh", *args]
-    p = subprocess.run(cmd, check=True, stdout=output or subprocess.PIPE, input=stdin, timeout=read_timeout(360))
+    timeout = read_timeout(360)
+    require(all(type(arg) is str for arg in args), "invalid gh arguments")
+    if args[:3] in (("api", "--method", "POST"), ("api", "--method", "PATCH")):
+        from scripts.release import policy
+
+        lease = WRITE_LEASE.get()
+        require(lease and len(lease) == 7 and lease[:3] == (
+            os.getenv("GITHUB_RUN_ID"), os.getenv("GITHUB_JOB"), os.getenv("TRUEID_POLICY")
+        ) and lease[4] == os.getenv("GITHUB_SHA") and "refs/tags/" + lease[5] == os.getenv("GITHUB_REF"),
+                "missing current policy lease")
+        allowed = _cli_write(args[2:], stdin, lease)
+        remaining = lease[3] - policy.now()
+        require(1 < remaining <= policy.LIFETIME, "expired policy before remote write")
+        require(allowed, "unsupported gh write")
+        _WRITE_GRANT.set(None)
+        timeout = min(timeout, remaining - 1)
+    else:
+        # gh api can infer a write from fields or input without an explicit method.
+        require(stdin is None and _cli_read(args), "unsupported gh command")
+    p = subprocess.run(cmd, check=True, stdout=output or subprocess.PIPE, input=stdin, timeout=timeout)
     if output is None:
         return loads(p.stdout) if json_output else p.stdout
 
@@ -292,8 +382,9 @@ def current(s):
 
 
 def context():
-    from scripts.release import checks, reviews
+    from scripts.release import checks, policy, reviews
 
+    WRITE_LEASE.set(None)
     versions(release=True)
     require(
         not git("status", "--porcelain", "--untracked-files=all")
@@ -302,31 +393,33 @@ def context():
     )
     s = identity(os.environ, git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}"))
     require(cli("version", json_output=False).decode().split()[2] == GH, "unexpected gh version")
-    run = current(s)
     job = os.environ["GITHUB_JOB"]
-    checks.wait(s, run, os.environ["DRAFT_ID"] if job == "publish" else None)
-    reviews.coverage(s["commit"], s["tree"])
-    require(not pages("code-scanning/alerts?ref=refs/heads/main&state=open"), "open CodeQL alerts")
-    envs = []
-    for name in ("trueid-stage", "trueid-publish"):
-        env = api("environments/" + name)
-        require(env["name"] == name and type(env["id"]) is int and env["id"] > 0
-                and env.get("can_admins_bypass") is False, "environment drift or bypass")
-        envs.append(env)
-        require(
-            any(
-                x["type"] == "required_reviewers" and x.get("prevent_self_review") is True
-                and any(y["type"] == "User" for y in x["reviewers"])
-                for x in env["protection_rules"]
-            ),
-            "missing protected environment " + name,
-        )
-    require(envs[0]["id"] != envs[1]["id"], "same approval environment")
+    rid = _draft_id(os.getenv("DRAFT_ID")) if job == "publish" else None
+
+    def verify(run):
+        signed, envs, expires = policy.authorize(s, run)
+        for pr in reviews.coverage(s["commit"], s["tree"], signed=signed):
+            checks.pr_comparison(pr)
+        require(not pages("code-scanning/alerts?ref=refs/heads/main&state=open"), "open CodeQL alerts")
+        require(envs[0]["id"] != envs[1]["id"], "same approval environment")
+        if job in ("stage", "publish"):
+            history = pages("actions/runs/" + s["run"] + "/approvals")
+            approvals(envs[:1] if job == "stage" else envs, history, run["actor"]["id"])
+        again = current(s)
+        require(all(run[k] == again[k] for k in ("workflow_id", "check_suite_id", "actor")), "producer drift")
+        reviews._policy(signed)
+        return expires
+
+    expires = checks.wait(s, None, rid, verify=verify)
+    require(type(expires) is int, "expired policy after authorization")
+    remaining = expires - policy.now()
+    require(type(remaining) is int and 0 < remaining <= policy.LIFETIME, "expired policy after authorization")
     if job in ("stage", "publish"):
-        history = pages("actions/runs/" + s["run"] + "/approvals")
-        approvals(envs[:1] if job == "stage" else envs, history, run["actor"]["id"])
-    again = current(s)
-    require(all(run[k] == again[k] for k in ("workflow_id", "check_suite_id", "actor")), "producer drift")
+        require(remaining > 1, "expired policy before remote write")
+        WRITE_LEASE.set((s["run"], job, os.environ["TRUEID_POLICY"], expires,
+                         s["commit"], s["ref"].removeprefix("refs/tags/"), rid))
+    if job in PROOF_JOBS:
+        require(remaining > attest_lease_limit(), "attestation outside validated policy window")
     return s
 
 
@@ -455,14 +548,17 @@ def verify_release(d, folder, s, rid, draft, title, body):
     a = d["assets"]
     names = inventory() | {"SHA256SUMS"}
     require(
-        len(a) == len(names) == len({p["id"] for p in a}) and {p["name"] for p in a} == names, "asset set"
+        type(a) is list and len(a) == len(names)
+        and all(type(p) is dict and type(p.get("id")) is int and p["id"] > 0 for p in a)
+        and len({p["id"] for p in a}) == len(names) and {p["name"] for p in a} == names,
+        "asset set",
     )
     for p in a:
         f = folder / p["name"]
         require(
             p["state"] == "uploaded"
-            and p["digest"] == "sha256:" + digest(f)
-            and p["size"] == f.stat().st_size,
+            and type(p.get("size")) is int and p["size"] == f.stat().st_size
+            and p["digest"] == "sha256:" + digest(f),
             "release asset integrity",
         )
 
@@ -655,23 +751,38 @@ def notes():
     return "TrueID v" + version() + " — unsigned Windows builds and verification", body
 
 
+def _draft_id(value):
+    require(type(value) is str and re.fullmatch("[1-9][0-9]{0,19}", value), "no validated draft ID")
+    return value
+
+
+def _release_id(data):
+    rid = data.get("id")
+    require(type(rid) is int and 0 < rid < 10**20, "invalid release ID")
+    return rid
+
+
+def _draft_payload(tag, commit, title, body):
+    data = {
+        "name": title,
+        "tag_name": tag,
+        "target_commitish": commit,
+        "draft": True,
+        "prerelease": False,
+        "body": body,
+    }
+    return json.dumps(data).encode()
+
+
 def draft(s, folder):
     verify_sums(folder)
     title, body = notes()
     tag = "v" + version()
     releases = pages("releases")
     require(
-        not any(x["tag_name"] == tag for x in releases),
+        s["ref"] == "refs/tags/" + tag and not any(x["tag_name"] == tag for x in releases),
         "release exists or ambiguous history",
     )
-    data = {
-        "name": title,
-        "tag_name": tag,
-        "target_commitish": s["commit"],
-        "draft": True,
-        "prerelease": False,
-        "body": body,
-    }
     # Create once. An interrupted or colliding draft always requires manual review.
     d = cli(
         "api",
@@ -680,35 +791,42 @@ def draft(s, folder):
         "repos/" + REPO + "/releases",
         "--input",
         "-",
-        stdin=json.dumps(data).encode(),
+        stdin=_draft_payload(tag, s["commit"], title, body),
     )
-    rid = d["id"]
+    rid = _release_id(d)
     require(
-        isinstance(rid, int)
-        and rid > 0
-        and d["draft"]
+        d["draft"] is True
+        and d["prerelease"] is False
         and d["tag_name"] == tag
         and d["target_commitish"] == s["commit"]
-        and not d["assets"],
+        and d["name"] == title
+        and d["body"].replace("\r\n", "\n").strip() == body.strip()
+        and d["assets"] == [],
         "unexpected draft",
     )
+    source = (s["run"], s["commit"], s["ref"])
     for n in sorted(inventory() | {"SHA256SUMS"}):
         p = folder / n
-        a = cli(
-            "api",
-            "--method",
-            "POST",
-            f"https://uploads.github.com/repos/{REPO}/releases/{rid}/assets?name={n}",
-            "-H",
-            "Content-Type: application/octet-stream",
-            "--input",
-            str(p),
-        )
+        token = _WRITE_GRANT.set((source, str(rid), p))
+        try:
+            a = cli(
+                "api",
+                "--method",
+                "POST",
+                f"https://uploads.github.com/repos/{REPO}/releases/{rid}/assets?name={n}",
+                "-H",
+                "Content-Type: application/octet-stream",
+                "--input",
+                str(p),
+            )
+        finally:
+            _WRITE_GRANT.reset(token)
         require(
             a["name"] == n and a["digest"] == "sha256:" + digest(p) and a["size"] == p.stat().st_size,
             "uploaded asset mismatch",
         )
     created = api(f"releases/{rid}")
+    require(_release_id(created) == rid, "draft ID changed")
     verify_release(created, folder, s, rid, True, title, body)
     return str(rid), asset_ids(created)
 
@@ -720,31 +838,46 @@ def asset_ids(d):
 
 
 def publish(s, folder, rid, ids):
-    require(re.fullmatch("[1-9][0-9]*", rid), "no validated draft ID")
+    from scripts.release import policy
+
+    _draft_id(rid)
     title, body = notes()
     route = "releases/" + rid
+
+    def checked_snapshot(data):
+        require(_release_id(data) == int(rid), "draft ID changed")
+        verify_release(data, folder, s, int(rid), True, title, body)
+        require(asset_ids(data) == ids, "draft asset IDs changed")
+        # Preserve JSON types even in nested fields outside the asset-ID digest.
+        return policy.canonical(data)
+
     d = api(route)
-    verify_release(d, folder, s, int(rid), True, title, body)
-    require(asset_ids(d) == ids, "draft asset IDs changed")
+    snapshot = checked_snapshot(d)
     releases = pages("releases")
     require(
-        [r["id"] for r in releases if r["tag_name"] == d["tag_name"]] == [int(rid)],
+        [_release_id(r) for r in releases if r["tag_name"] == d["tag_name"]] == [int(rid)],
         "competing draft",
     )
     # Keep the read/check window short. GitHub does not expose a release-wide transaction.
-    require(api(route) == d, "concurrent draft edit")
-    result = cli(
-        "api",
-        "--method",
-        "PATCH",
-        "repos/" + REPO + "/" + route,
-        "-F",
-        "draft=false",
-        "-F",
-        "prerelease=false",
-        "-f",
-        "make_latest=true",
-    )
+    require(checked_snapshot(api(route)) == snapshot, "concurrent draft edit")
+    source = (s["run"], s["commit"], s["ref"])
+    token = _WRITE_GRANT.set((source, rid, None))
+    try:
+        result = cli(
+            "api",
+            "--method",
+            "PATCH",
+            "repos/" + REPO + "/" + route,
+            "-F",
+            "draft=false",
+            "-F",
+            "prerelease=false",
+            "-f",
+            "make_latest=true",
+        )
+    finally:
+        _WRITE_GRANT.reset(token)
+    require(_release_id(result) == int(rid), "release ID changed")
     verify_release(result, folder, s, int(rid), False, title, body)
     require(asset_ids(result) == ids, "asset substitution")
 

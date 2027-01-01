@@ -25,12 +25,28 @@ Availability after retention is unknown.
 | [MSVC](https://github.com/TadeuszWolfGang/TrueIDv2/actions/runs/52854382050/job/163619761792) | 18282764842 | `ed345d0c98a10b8665c473ffaaaa5591d8b02d49be2ecdee3d36539ad4926af7` |
 | [MinGW](https://github.com/TadeuszWolfGang/TrueIDv2/actions/runs/52854382050/job/163619762295) | 18283971163 | `990d81788ad12b2f3f541629e94a8bc05af8472e7e09b59cf466a12558921597` |
 
-The working changes below have no hosted result. Their file manifest excludes
-this page. They add range and reviewer checks, non-publishing validation, Linux
-notices, clearer Sycope instructions and explicit server PTR consent. Separate
-read-only verification requires the original publication and trusted staging
-record. A new PR head, resulting main push and final protected tag each need
-their own evidence. No release hashes or SignPath approval are claimed.
+### Subsequent PR evidence and scope boundary
+
+The [F1–F9 head](https://github.com/TadeuszWolfGang/TrueIDv2/commit/93cc40eadc4e0e2085472d0dbd97f6fa842fdaec)
+had tree `ff4c72a3ee3b67b1e6136634c83b7b248f4314ef`. The synthetic merge
+`f9529b0f4f7dbe34f0a3e7145ff2c16721f0536c` had the same tree. On 2026-12-31 UTC,
+10 PR workflows completed successfully on attempt one: 18 Actions jobs including
+[release contracts and packaging](https://github.com/TadeuszWolfGang/TrueIDv2/actions/runs/52952176090)
+and [both Windows targets](https://github.com/TadeuszWolfGang/TrueIDv2/actions/runs/52952176031),
+plus a separate [PR CodeQL verdict](https://github.com/TadeuszWolfGang/TrueIDv2/runs/163947686702).
+These results belong to that revision only. Neither CI nor AI review is a human approval.
+
+The scoped manifest below also includes local F10–F13 release-control changes.
+They bind the CodeQL comparison to the PR number and corroborate it with the
+synthetic merge's ordered parents and tree. Main push analysis requires a
+run-bound SARIF upload ID rather than timestamp proximity. A single deadline
+applies through final verification. The controls bind scheduled checks to their
+own first attempts, verify short-lived [owner evidence](../PROCEDURE.md#signed-owner-statement)
+and distinguish candidate validation from the dated release preflight. There is
+no hosted claim for these additional bytes. Separate read-only verification
+requires the original publication and trusted staging record. A new PR head,
+resulting main push and final protected tag each need their own evidence.
+No release hashes or SignPath approval are claimed.
 
 On 2026-12-31 UTC the offline release tests used synthetic API responses,
 PE files, attestation claims and runner evidence. Isolated Linux packaging exercised
@@ -559,13 +575,14 @@ planned names. It cannot confer hosted provenance.
 <!-- BEGIN checked inputs -->
 Baseline `v0.8.1` commit `a7126bb7d68a1e8c2a3561e4671e4551e98be664`, tree `e4de707ece09ed8ca9c2747e2c7f8d3aab5e9cbc`.
 
-Scoped changes excluding this page, 80 files. SHA-256 of the UTF-8 lines with LF below `3f0f9624ba8b8b835fc13649bb217c1482380cbddc9c117c88ca8c83722b4a33`.
+Scoped changes excluding this page, 83 files. SHA-256 of the UTF-8 lines with LF below `9a8cd21eeeccd6503d705d033cde3365929531cba27166921acdd787ee5bba50`.
 
 ```text
 4f34b751b166126aa7327f1fd1602541c47359e30af71348652955b613353041  .env.example
 b48493469c00345f5442acc9e90015e2b8d534becdd76c2104b209dbc276a3b9  .gitattributes
+6188e8b91bd433b24ab63f11de3dca3a48645c00bdd2d43a32fb4ba0644b60bb  .github/workflows/codeql.yml
 31337384e1e2d88b793c6d5607b27e2857aa7a7a0d8917f74fa8f390c03aaa5d  .github/workflows/release-validation.yml
-45eadedb71a3f4af1de54d751eceaff07b38d2a2c6baddba2d2aa37604becf68  .github/workflows/release.yml
+600e8bfa79378017ed4d7081eb330faef449440b7b1f62f3ffa716026500a73d  .github/workflows/release.yml
 417cdc73579d68c8b0e3ecf45a1bd9c6b2dff93b371060cf8d899883ecbdb8e5  .github/workflows/security-scan.yml
 ce9135bd32562221c01bfb845474355363936d959245822941b6b6595849add7  .github/workflows/windows-agent-smoke.yml
 3611dbf16bc75f5fc5bdd923bc08fc151203b0ecfa03a988d70e84ed437d4178  CHANGELOG.md
@@ -597,34 +614,36 @@ f9421e1e827dfd25e3b5ea983c90ac69f60050033243d53bdf9959176611a2cf  crates/ingest/
 8f2811291613d03850577d7f1b5d85a5a087f95605d99c6509dc3245cc401f2e  crates/utils/Cargo.toml
 7b9f8e8a702df311e636f52ad1180345c8060dc4b1430d0400251104c87cf97f  deploy/systemd/trueid.env.example
 4ee154e9618bbdbfea66c6aaabdbd3481704135a4136889bd68e826341e871c9  docker-compose.yml
-a43650e9bf416c47d9befdaa0b049d50eb0fda735c6f710eec51762a1d3700fe  docs/CODE_SIGNING.md
+e3825941131c81e6829f5b119b2fb08079bfc09c38365a2f33834704290ab56e  docs/CODE_SIGNING.md
 ca9bbcfa84c20a8f67820af2d7af004d8fe92edde5a636a11bfe851e992b1af7  docs/DEPLOYMENT.md
 ef2e3c1c515f2ecd2ad474a743527af3bdb4a57549fcc97cd011bd9edf9a74cb  docs/INTEGRATION_GUIDE.md
 97002bf2a0c927f13ffcc11ef8cf18b95a7d09c71f10cb2cdc84cb90d71efe6e  docs/PRIVACY.md
 ff2cd59f760f4f240a5cc44ce76893cf0d513612c6bc0f702b59884cbcfc7bf3  docs/WINDOWS_AGENT.md
 33ae242a769c788481b81e110e7fdf5844d5df7cf4788823e862eec5cc7cde9a  docs/openapi.yaml
-4f22e85eec784e01f0d40985b2c4c66ce654ab353c46953ada4f6e53723829cb  docs/releases/PROCEDURE.md
+9cff519eeb52bba2d88dab83478008ccae060e225713fb469c7079c2a564ac7c  docs/releases/PROCEDURE.md
 3c196e92ad8cff1dd6488167b5221ddb7ec84f79f23b121d0ac00966f7071362  docs/releases/template.md
 2e652021c589650b8f45e5d6e7ec24adf96f03faf520ec694c44fddebab39630  docs/windows/MinGW-w64-runtime.txt
 63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177  docs/windows/winpthreads.txt
 cb385b6840d79b60bb3766a28e726eb845221a1615ccae21c5b169c57425b4bc  scripts/generate-secrets.sh
 c6cab83cbbbecf9e10c1992eda5fc2d1f65531751bf6cf8c94c3be52c5de4c08  scripts/install.sh
 47fc1134f65e4a0335b2492de8379c8b3b8344f5fb75b9d7cbbb8768dd26da4a  scripts/package-systemd.sh
-1fead8494fbe3932df0f8de50611ba35f8c90467190a24385ca3908385e9acc6  scripts/release/checks.py
+8ab85b7dc23733cfffc806560e6b8c3903d2c092a4851709b424f2a503925cbf  scripts/release/checks.py
 8700e6253796e4cb3890963bc2a2a3fa9c86451bb69bce344d14275f59fb9672  scripts/release/linux_notices.py
 47a23159044f54c63c36280c6c5c26900f3533060f79d9d1313494e84d63b6b5  scripts/release/pin-gh.sh
 932533147b7c61a6248d869e35ef923c8b246899210365cc70369fb235ab9e2e  scripts/release/platforms.py
+cbaa37525cae16279d627e8ff7c882e8fe38f01b7b0c5dfc0b6a98ba094261cf  scripts/release/policy.py
 f9775941fec1fc4ffe4672a1bf5d713f7d175b86041b40d29af3c77b0942a674  scripts/release/radius.LICENSE
-6a5bf686cef0b14e80ad544c2317a5bdca912d090bc22208b8acff040c738c26  scripts/release/rehearse.py
-07bb415838187d431c046903f9c22c4bcbb0c58f1fad32197b48b1f2e771d2e8  scripts/release/release.py
-5de1ec4863464b355c64552bc5e3cee8f493f47e6eb77f29803b18c5aa5e25dc  scripts/release/reviews.py
+1f913f3366b99e1aca606974b9dff78a2df4d1108ab73acb4e63cab904e60d7d  scripts/release/rehearse.py
+0815cdb1c3198d4ffd634f958375a758e5a07a5aa005f78ff053034964cbfdd6  scripts/release/release.py
+26aa7d2de9a1a8887b332589ef9c586889a995a4e2bdd9af93406f0f8943a956  scripts/release/reviews.py
 b77f0581790dbe066a2d78cfde1b9ca9c0d84815a68160187c5c18d42287a3fd  scripts/release/signpath.xml
 061c68a0842e51c759884a4be86972c2d4c4aa45d12fbb9ad2b85150f7d3eb31  scripts/release/sycope_package.py
 8f9216f7c56572a9436b8ff02610dbee8545e2c2032bb8455a602e22f04e6b75  scripts/release/templates/Docker.mk
 8a8aeabb89810e475848bb1f1e831827e36a1fefc0f39c50bebed0f939cc9bb2  scripts/release/templates/docker.md.in
 ed36c4c32f0678d8e7951b3dbfe8985c652fb1b2f2a9472db38c7ce6e3986b9e  scripts/release/templates/systemd.md.in
-8c6f1f0117ce839b43ecb09b14aed1ea2f036d5907bd7a173a583c2e1a912aab  scripts/release/test_gate.py
+321dd9cf9e4f38baf992405f5fea4872c999463aff3eacfa307f46452e37b2ce  scripts/release/test_gate.py
 2ddf8aa56386c4a698afcd903b4783d496d6882fe99af1fa9e09374360493b96  scripts/release/test_platforms.py
+aae3f09643fbfba6b736c51b2dc430dc0297d3324521bbcfb413b764533a6a9d  scripts/release/test_policy.py
 eccc54294df389f2643cd087ace05dad21a25115dd3ece59ccb054a6add13d58  scripts/release/test_rehearsal.py
 2338eedeab07f112640e77d966824814bfc7074eeee5a131e7d5bafd7be0cea3  scripts/release/test_release.py
 c30e41fb7f200a00f10948fdb25c4b7d873a820351e832875d42840010f5fd8a  scripts/release/test_reverse_dns.py

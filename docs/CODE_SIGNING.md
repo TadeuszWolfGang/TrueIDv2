@@ -126,8 +126,16 @@ include `glibc-compat`, `integration`, `acceptance`, `audit`, `dependency-audit`
 `windows-agent-smoke`, `windows-web-jwt`, `sast`, `dast`, `container-scan`,
 `sdk-image-scan`, `Analyze (rust)` and `live auth acceptance (producer-only)`.
 For v0.8.2 also verify `windows-agent-mingw`, `release-contracts`,
-`package-linux-amd64`, `package-linux-arm64`, `package-sycope` and the separate
-CodeQL result. Confirm actual issuing apps, triggers and branch rules.
+`package-linux-amd64`, `package-linux-arm64` and `package-sycope`. Verify the
+separate CodeQL comparison on each PR head. For a main push require the exact
+successful Rust job, a matching SARIF upload ID bound to its first attempt,
+and no open scanning alerts. Neither time proximity nor a later scheduled
+scan identifies the push. Check the marker before its retention period ends.
+Scheduled jobs count neither as push evidence nor as name-only duplicates.
+Confirm actual issuing apps, triggers and branch rules. Require a short-lived
+[signed owner statement](releases/PROCEDURE.md#signed-owner-statement) for
+permission-redacted settings even in unsigned mode. This authorizes no product
+signing and is not proof of continuous enforcement.
 Apply the [review and recovery rules](releases/PROCEDURE.md#review-and-recovery-rules)
 to each integration since v0.8.1. The owner must independently verify a
 complete human reviewer roster. Neither repository write access, AI feedback

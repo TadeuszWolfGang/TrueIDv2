@@ -9,8 +9,10 @@ and freeze edits to the release, tag and main while it is under review.
 
 ## Rehearse without publishing
 
-Use Python 3.11 or newer from the project root. No GitHub token, network or signing
-credentials are necessary for the rehearsal. Use the same reviewed changes on all systems.
+Use Python 3.11 or newer and OpenSSH with `ssh-keygen -Y` from the project root.
+The offline tests generate disposable test-only Ed25519 keys in a temporary directory.
+They do not require a GitHub token, network, agent or signing credentials. No product
+is signed. Use the same reviewed changes on all systems.
 
 ```sh
 make release-rehearsal RELEASE_PYTHON=python3.12
@@ -64,6 +66,23 @@ For a later development version the offline tests continue without comparing new
 work to the frozen v0.8.2 page. Review a new baseline, snapshot mapping, reviewer
 roster and release-range policy for that cycle before promotion.
 
+**Finalization is a separate decision.** Until that decision keep `Unreleased` and
+use `python3.12 -IB scripts/release/rehearse.py --candidate`. When authorized,
+set the first heading to `## [0.8.2] — YYYY-MM-DD` with the agreed real UTC date,
+review the exact changelog and full scope, then run:
+
+```sh
+python3.12 -IB scripts/release/rehearse.py --update v0.8.1
+python3.12 -IB scripts/release/rehearse.py --check v0.8.1
+python3.12 -IB scripts/release/rehearse.py --release-ready
+```
+
+The last command checks the date, offline tests and exact pinned manifest. It
+neither writes nor proves release authority. The publisher requires that mode.
+Do not date a release just to make a preflight pass. Refresh the PR description
+and evidence links for the actual head only after an authorized push. Require a
+fresh independent approval and CI after every change, including the date.
+
 ## Review and recovery rules
 
 For v0.8.2, start at v0.8.1 peeled to
@@ -85,20 +104,65 @@ no vote. A trusted change request requires that reviewer's later valid approval
 on the final head before merge. Outside objections remain visible for triage.
 Never clear real feedback or override repository enforcement. AI review cannot vote.
 
-The release token must see the active main PR rule, required count, stale-review
-dismissal and an explicitly empty bypass list. A protected flag alone is insufficient.
-GitHub can [omit bypass actors](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset).
-Missing proof blocks dispatch progression even after a manual settings review.
-Do not add an administrative token. If necessary, obtain separate approval for
-a verifiable policy evidence source. Independently confirm environment and
-tag restrictions, no bypasses, emergency recovery and availability of reviewers.
+The owner must see the active main PR rule, positive review count, stale-review
+dismissal and explicitly empty bypass lists on review and tag immutability rules.
+GitHub can [redact bypass actors](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset).
+A protected flag, an unsigned assertion or an absent property alone is not evidence.
+Use the [signed owner statement](#signed-owner-statement) below. Do not put an
+administrative token, private key or signing agent on a runner.
 
 The check gate compares the full run inventory, workflow definitions, first-attempt
-jobs, their issuing app and suite, all check runs and separate CodeQL evidence.
-It reads `filter=all` to retain the full result history. Legacy commit statuses
-use anonymous public reads bound to repository and SHA. Access denial or rate
-limits stop the gate. The 120-second observation budget includes read time and
-bounded backoff. A result arriving after the deadline cannot authorize promotion.
+jobs, their issuing app and suite, all check runs and event-specific CodeQL evidence.
+Every reviewed PR head must have exactly one `CodeQL` check in the full history.
+It must be a successful comparison from `github-advanced-security`; even an
+earlier failed or duplicate check on that same head makes it ambiguous.
+The head SHA alone does not identify a PR. Match the trusted app's entire
+canonical branch-alerts summary to the reviewed PR number without following
+the link. The check's `pull_requests` list can be empty after merge. If it
+is populated, require exactly one entry with the same PR ID, number, base and
+head repositories, refs and SHAs. A missing list or a conflicting link fails.
+
+In both cases corroborate the comparison with the Rust CodeQL analysis at
+`refs/pull/N/merge`. Inspect the Git objects of the synthetic test merges:
+require exactly one successful analysis for the reviewed head, with ordered
+parents `[reviewed base, reviewed head]` and the reviewed head's tree. Ignore
+repeat scans of an older synthetic merge only when their analysis IDs are
+distinct and the second parent identifies a different head. A repeated ID or
+multiple analyses for the reviewed head still fail. This is not the final merge
+on main. Check availability before release: inaccessible or ambiguous
+evidence or a changed summary format stops promotion, with no SHA-only or
+timestamp fallback.
+
+For a public main push, the verified `Analyze (rust)` job records the
+[SARIF upload ID](https://github.com/github/codeql-action/blob/v4/analyze/action.yml)
+in a small Actions artifact's name, together with the run ID and attempt. This
+marker is not a SARIF report, a release asset or an independent signature. Trust
+depends on the exact reviewed workflow and its successful producer. Bind the
+marker to the push run, repository and commit using GitHub artifact metadata.
+Require a single error-free [analysis](https://docs.github.com/en/rest/code-scanning/code-scanning#list-code-scanning-analyses-for-a-repository)
+with that upload ID, SHA, `refs/heads/main`, `.github/workflows/codeql.yml:analyze`,
+`CodeQL` and `/language:rust`. Job timestamps are not proof of an upload. Delayed
+processing or overlapping scheduled jobs cannot change the required ID.
+Missing, expired, malformed or ambiguous evidence stops promotion; do not
+substitute a later scan or re-create a marker by hand. The workflow requests
+90 days of retention; verify the actual availability before authorizing the
+tag. Open alerts still block promotion. A comparison on
+main, if present, must also be genuine.
+
+Only the four known schedules (CodeQL, security, SDK image, Python dependencies)
+may contribute like-named jobs after independent push validation. Match each to
+the same definition, exact SHA, first attempt, job, check, issuer and suite.
+Missing, failed, unbound or ambiguous required results stop promotion. Scheduled
+jobs never replace push evidence. Use `filter=all` to retain the full check
+history. Legacy commit statuses use anonymous public reads bound to repository
+and SHA. Access denial or rate limits stop the gate. One 120-second observation
+budget starts before the first producer API read. It covers check reconciliation,
+read time, bounded backoff, the owner policy, review and PR comparison evidence,
+open alerts, environment approvals and final revalidation of the producer and
+signed main rules. Limit each evidence request, local Git read and `ssh-keygen`
+verification to the remaining observation time, retaining any shorter operation
+limit. Do not start another operation once this budget is exhausted. A result
+arriving at or after the deadline cannot grant a write lease or authorize promotion.
 A lost page, denied read, failure or unknown promotion state stops the run.
 A prior first-attempt release refusal can be reconciled only at dispatch or
 gate, before any producer executed, with no artifacts, conflicting release or
@@ -111,6 +175,125 @@ sources and compiler output. Review redistribution and source obligations
 before publishing. Retain the notices on installation. For Sycope compare
 the ZIP digest to both SHA256SUMS and the verification record's platforms map.
 Only Windows has the four proposed attestation subjects.
+
+## Signed owner statement
+
+This is authorization evidence for **one unsigned workflow dispatch**, not a
+product signature or a substitute for PR, stage or publication approvals. Its
+trust root is the fixed personal owner ID and that account's currently registered
+[SSH signing keys](https://docs.github.com/en/rest/users/ssh-signing-keys#list-ssh-signing-keys-for-a-user),
+not a key supplied by a repository variable or the dispatcher. Require a trusted
+Ed25519 signing key listed in the first 100 entries. Never auto-enroll a key.
+Stop on an owner change, inaccessible API, unsupported key or missing version.
+Test read access and the exact GitHub response shapes before enabling releases.
+
+Only after separately authorizing and verifying the protected annotated tag,
+use the exact reviewed clean checkout and the owner's existing authenticated
+read access. Freeze settings and the reviewer roster for the entire operation.
+Inspect and record outside CI: the allowed creation principals; a separate
+no-update/no-delete tag rule with no bypass (both rules include `refs/tags/v*`,
+no exclusions); effective main review and CI rules; MFA and independence of
+every eligible reviewer; and the two environments. Each environment must use
+exactly one [custom deployment policy](https://docs.github.com/en/rest/deployments/branch-policies#list-deployment-branch-policies):
+type `tag`, pattern `v*`. An identically named branch policy is not equivalent.
+Check the rule ID, type and pattern in both the owner and runner views. Require
+named users from the reviewer roster, prevent self-review and disable administrator
+bypass. Independently inspect that last setting for each environment in GitHub.
+Never treat an unknown value as consent. Keep a second person available.
+
+Set `TRUEID_V082_REVIEWER_IDS` locally to the **same frozen numeric list** as in
+GitHub. Set `KEY_ID` to the owner's GitHub SSH signing-key ID, `OWNER_KEY` to
+its local key path and `EVIDENCE` to an access-restricted directory outside the
+checkout. Start with new filenames; do not overwrite or reuse earlier evidence.
+
+After checking the administrator setting in GitHub, manually create
+`$EVIDENCE/environment-controls.json` outside the repository. Use a regular
+UTF-8 file of at most 2,048 bytes with LF endings and a final LF, no BOM,
+duplicates or extra fields. The top-level object must contain exactly
+`trueid-stage` and `trueid-publish`. Each value is an object containing:
+
+- `id`: the environment's positive numeric GitHub ID (distinct for each).
+- `updated_at`: the exact current UTC `Z` timestamp from that environment.
+- `can_admins_bypass`: the JSON boolean `false`, only after direct inspection.
+
+Do not generate this file from a missing API field. The owner statement labels
+the setting as an attestation, not as a value measured by the runner. If the
+API does expose the field, only `false` is admissible. Any inaccessible
+setting, contradictory value or change of ID or timestamp stops preparation.
+`--confirm-manual-controls` is a separate assertion about reviewer eligibility
+and MFA. It does not replace either environment inspection.
+
+The following are separate owner actions, never automatic release steps:
+
+```sh
+python3.12 -IB scripts/release/policy.py prepare --key-id "$KEY_ID" \
+  --confirm-manual-controls --environment-controls "$EVIDENCE/environment-controls.json" \
+  > "$EVIDENCE/policy.json"
+# Stop. Review the exact JSON, release objects, permissions and all manual assertions first.
+ssh-keygen -Y sign -f "$OWNER_KEY" -n trueid.release-policy.v1 "$EVIDENCE/policy.json"
+python3.12 -IB scripts/release/policy.py pack "$EVIDENCE/policy.json"
+```
+
+`prepare` does not sign. It requires a nonempty effective `required_status_checks`
+ruleset on main, without bypass. Verify every rule against the approved
+protection plan, including each issuer. The statement freezes the observed
+rules, not a universal list of contexts. Do not sign an incomplete configuration.
+On each observation, match each effective PR rule to one active repository
+ruleset by ID, source and all typed parameters. Require a positive integer
+approval threshold and dismissal of stale reviews. Both owner observations
+must agree, even if a changed rule would not change the maximum threshold.
+Compare both the effective PR rules and required status checks with the signed
+snapshot on every review-policy read and again after verifying the producer.
+Losing or changing a separate status-check rule also stops promotion.
+Check the complete creation bypass list and its canonical digest before signing.
+Compare type, ID and mode for each principal. For the dedicated creation rule,
+only `always` (also the GitHub default when omitted) is supported. A branch-only
+`pull_request` mode or an unaudited `exempt` principal is not acceptable. The
+runner must match that digest if the list is visible. A hidden list requires
+the signed digest and rule version.
+
+`pack` verifies the detached signature locally and emits a timestamp, key ID,
+creation-principals SHA-256 and Base64 signature, separated by dots. Preserve
+the document and signature privately. Treat the proof as a **public** workflow
+input, not a secret; do not copy it into chat, logs or source.
+
+The dispatch window starts at the authenticated GitHub response's `Date` at
+the beginning of preparation. Collection, review and signing consume that
+window. The run's `created_at` must be between that second and 600 seconds later,
+inclusive. No owner or runner wall-clock adjustment extends this interval. CI
+uses a fresh GitHub sample and monotonic elapsed time, charging transport and
+second rounding against the remaining budget. A cached (`Age`), ambiguous or
+malformed sample, or more than 30 seconds in transit, stops the operation.
+The owner must dispatch within this window using the exact tag,
+`mode=unsigned` and the single-line `policy` input. The workflow run ID is not yet
+known at preparation: the signed prior release-run inventory must still match
+when excluding exactly the current run. Reuse after another observable dispatch
+fails. Never delete earlier runs. A new dispatch always needs fresh approval.
+
+CI reconstructs the canonical statement from the live public projection, the
+verified tag object, commit, tree, branch and tag rule versions, reviewer IDs,
+environments and release-run history. Every control job rechecks the owner key
+and signature. Expiry is four hours from the signed issuance second, including
+approval waits. The release API helper accepts only the expected read forms
+and explicit `api --method POST` or `api --method PATCH` writes. Alternative
+method syntax, implicit writes and unrecognized commands are not reads.
+Bind each write lease to the run, job, owner proof, commit and tag. Stage can
+only create the exact draft payload for that revision and upload the verified
+files to the draft returned by that creation. It cannot publish. Publish can
+only promote the positive, canonical draft ID admitted for that job, after
+checking the assets and rereading the same draft. It cannot create or upload.
+Before each release API write, the stage or publish job must
+have more than one second remaining. Its command timeout cannot exceed the time
+left minus one second. For each Windows proof job the pre-attestation check
+requires **more than 1,260 seconds**: the entire 20-minute job limit plus a
+60-second guard for the subsequent two attestation actions. This relies on
+GitHub enforcing the job timeout; it is not per-request cancellation or proof
+that a remote service has finished processing an accepted request.
+Stop on expiry; reconcile any draft or partial effect without an automatic retry.
+The owner attests hidden controls at a point in time. A signature cannot show
+continuous enforcement, unreported changes to hidden fields or historical MFA.
+Recheck settings and audit history before each human decision; stop on drift,
+missing evidence or any doubt. Do not relax permissions to unblock this check.
 
 ## Operator gates
 
@@ -144,7 +327,7 @@ Only Windows has the four proposed attestation subjects.
 4. Only with tag authorization, create an immutable annotated `vX.Y.Z` on that exact
    commit. Verify the peeled tag, workflow revision and tree independently.
    With separate dispatch authorization select **coordinated-release**, choose
-   that protected **tag** as the workflow ref and set mode to **unsigned**.
+   that protected **tag**, set mode to **unsigned** and supply the fresh owner proof.
    Never dispatch from main with a text tag input. Check the actual run is on
    that tag. Monitor every job. The first attempt alone is eligible. A different
    attempt, expired wrapper, missing check, old main SHA or identity mismatch

@@ -23,28 +23,19 @@ def _actor(user):
     return _id(user.get("id"))
 
 
-def _policy():
-    """Active rules for main and an explicit, visible absence of bypass actors."""
-    active = [rule for rule in r.pages("rules/branches/main") if rule["type"] == "pull_request"]
-    r.require(active, "no active mandatory PR rule on main")
-    minimum = 0
-    for rule in active:
-        rid = _id(rule["ruleset_id"])
-        detail = r.api(f"rulesets/{rid}")
-        params = rule["parameters"]
-        r.require(
-            rule["ruleset_source_type"] == detail["source_type"] == "Repository"
-            and rule["ruleset_source"] == detail["source"] == r.REPO
-            and detail["target"] == "branch"
-            and detail["enforcement"] == "active"
-            and detail["id"] == rid
-            and detail.get("bypass_actors") == []
-            and [row["parameters"] for row in detail["rules"] if row["type"] == "pull_request"] == [params]
-            and params["dismiss_stale_reviews_on_push"] is True,
-            "mandatory main review or no-bypass evidence unavailable",
-        )
-        minimum = max(minimum, _id(params["required_approving_review_count"]))
-    return minimum, active
+def _policy(signed=None):
+    """Require explicit owner evidence for any permission-redacted field, on the same ruleset version."""
+    from scripts.release import policy
+
+    rules = r.pages("rules/branches/main")
+    if signed is None:
+        policy._main_reviews(rules, collecting=True)
+    else:
+        branch, status, _ = policy._main_controls(rules, collecting=False)
+        r.require(policy._main_projection(branch, status) == signed, "signed main rules changed")
+    active = [rule for rule in rules if rule["type"] == "pull_request"]
+    minimum = max(rule["parameters"]["required_approving_review_count"] for rule in active)
+    return minimum, policy.canonical(active)
 
 
 def _refs(tip):
@@ -79,7 +70,7 @@ def _integration(pr, base, head, merge):
     )
 
 
-def coverage(tip, tree):
+def coverage(tip, tree, *, signed=None):
     """Only conventional merges of an up-to-date branch with an identical reviewed tree."""
     r.require(
         r.version() == CYCLE
@@ -89,8 +80,9 @@ def coverage(tip, tree):
         "missing release history, moved baseline or wrong release tree",
     )
     _refs(tip)
-    minimum, rules = _policy()
+    minimum, rules = _policy(signed)
     previous = BASE
+    reviewed = []
     history = r.git("rev-list", "--first-parent", "--reverse", "--parents", BASE + ".." + tip)
     r.require(history, "no integrations since trusted baseline")
     for line in history.splitlines():
@@ -107,22 +99,28 @@ def coverage(tip, tree):
         r.require(len(rows) == 1, "missing or ambiguous associated PR")
         ref = rows[0]
         _integration(ref, base, head, merge)
-        number = _id(ref["number"])
+        number = _id(ref.get("number"))
         pr = r.api(f"pulls/{number}")
         _integration(pr, base, head, merge)
         r.require(
             pr["merged"] is True
-            and pr["number"] == number
-            and pr["id"] == _id(ref["id"])
+            and _id(pr.get("number")) == number
+            and _id(pr.get("id")) == _id(ref.get("id"))
+            and isinstance(pr["head"].get("ref"), str)
+            and pr["head"]["ref"]
+            and pr["head"]["ref"] == ref["head"].get("ref")
+            and all(type(p[side]["repo"]["id"]) is int for p in (ref, pr) for side in ("head", "base"))
             and pr["merged_at"] == ref["merged_at"]
             and _actor(pr["user"]) == _actor(ref["user"]),
-            "PR identity mismatch",
+            "PR identity mismatch for CodeQL comparison",
         )
         r.require(r.approved(pr, merge, minimum), "missing independent approval or unresolved trusted veto")
         r.require(r.api(f"pulls/{number}") == pr and r.pages(route) == rows, "PR drift during review")
+        reviewed.append(pr)
         previous = merge
-    r.require(previous == tip and _policy() == (minimum, rules), "release range or rule drift")
+    r.require(previous == tip and _policy(signed) == (minimum, rules), "release range or rule drift")
     _refs(tip)
+    return reviewed
 
 
 def _contributors(pr):
@@ -152,14 +150,19 @@ def _timestamp(value):
     return dt.datetime.fromisoformat(value)
 
 
-def approved(pr, tip, minimum):
-    """Use one exhaustive, owner-verified roster for approvals and change requests."""
-    r.require(pr["merge_commit_sha"] == tip and pr["merged"] is True, "wrong review target")
+def roster():
     raw = os.environ.get("TRUEID_V082_REVIEWER_IDS", "")
     r.require(re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", raw), "no verified human review roster")
     roster = set(map(int, raw.split(",")))
     r.require(len(roster) == len(raw.split(",")), "duplicate reviewer ID")
-    eligible = roster - _contributors(pr)
+    return roster
+
+
+def approved(pr, tip, minimum):
+    """Use one exhaustive, owner-verified roster for approvals and change requests."""
+    r.require(pr["merge_commit_sha"] == tip and pr["merged"] is True, "wrong review target")
+    roster_ids = roster()
+    eligible = roster_ids - _contributors(pr)
     start, end = _timestamp(pr["created_at"]), _timestamp(pr["merged_at"])
     route = f"pulls/{pr['number']}/reviews"
     rows = r.pages(route)
@@ -169,7 +172,7 @@ def approved(pr, tip, minimum):
     for v in sorted(rows, key=lambda x: (_timestamp(x["submitted_at"]), x["id"])):
         uid = _actor(v["user"])
         state = v["state"]
-        r.require(uid not in roster or v["user"]["type"] == "User", "invalid human review roster")
+        r.require(uid not in roster_ids or v["user"]["type"] == "User", "invalid human review roster")
         if state == "COMMENTED":
             continue
         r.require(state in ("CHANGES_REQUESTED", "DISMISSED", "APPROVED"), "unknown review state")

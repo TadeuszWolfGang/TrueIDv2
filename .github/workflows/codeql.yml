@@ -45,12 +45,40 @@ jobs:
         uses: github/codeql-action/autobuild@v4
 
       - name: Perform CodeQL analysis
+        id: analyze
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:rust"
           output: ${{ runner.temp }}/codeql-results
           upload: ${{ env.PRIVATE_PERSONAL == 'true' && 'never' || 'always' }}
           upload-database: ${{ env.PRIVATE_PERSONAL != 'true' }}
+
+      - name: Validate the public CodeQL ingestion identity
+        id: ingestion
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+        env:
+          SARIF_ID: ${{ steps.analyze.outputs.sarif-id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          if [[ ! "$SARIF_ID" =~ $pattern || "$SARIF_ID" == "00000000-0000-0000-0000-000000000000" ]]; then
+            echo "::error::CodeQL analyze did not return a sarif-id UUID."
+            exit 1
+          fi
+          # Identity only. Never upload the SARIF or a secret.
+          printf '%s\n' "$SARIF_ID" > "$RUNNER_TEMP/codeql-ingestion-marker"
+          echo "sarif_id=$SARIF_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the public CodeQL ingestion marker
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codeql-ingestion-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.ingestion.outputs.sarif_id }}-marker
+          path: ${{ runner.temp }}/codeql-ingestion-marker
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: false
 
       - name: Retain the private Rust report
         if: env.PRIVATE_PERSONAL == 'true'

@@ -168,17 +168,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--candidate", action="store_true")
+    mode.add_argument("--release-ready", action="store_true", help="Require final date and pinned evidence")
     mode.add_argument("--check", metavar="BASE_TAG")
     mode.add_argument("--update", metavar="BASE_TAG")
     args = parser.parse_args()
     version = contracts()
+    if args.release_ready:
+        r.require(r.versions(release=True) == version and snapshot_base(version), "no pinned release snapshot")
     suite = unittest.defaultTestLoader.loadTestsFromNames(
         ["scripts.release." + p.stem for p in sorted((r.ROOT / "scripts/release").glob("test_*.py"))]
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful() or result.skipped or not result.testsRun:
         raise SystemExit(1)
-    if args.candidate:
+    if args.candidate or args.release_ready:
         args.check = snapshot_base(version)
     if args.check or args.update:
         path, block = manifest(args.check or args.update)

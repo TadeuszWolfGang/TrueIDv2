@@ -8,6 +8,10 @@ on:
         required: true
         default: refuse
         options: [refuse, unsigned]
+      policy:
+        type: string
+        description: Short-lived owner policy proof for this protected tag
+        required: true
 permissions: {}
 concurrency:
   group: release-${{ github.ref }}
@@ -43,10 +47,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: bash scripts/release/pin-gh.sh
-      - run: python3 -IB scripts/release/rehearse.py --candidate
+      - run: python3 -IB scripts/release/rehearse.py --release-ready
       - run: python3 -IB scripts/release/release.py gate
         env:
           TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
+          TRUEID_POLICY: ${{ inputs.policy }}
           GH_TOKEN: ${{ github.token }}
 
   msvc:
@@ -267,6 +272,7 @@ jobs:
         run: python3 -IB scripts/release/release.py attest --variant msvc
         env:
           TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
+          TRUEID_POLICY: ${{ inputs.policy }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS: >-
             {"msvc":{"id":"${{ needs.msvc.outputs.id }}","digest":"${{ needs.msvc.outputs.digest }}"}}
@@ -327,6 +333,7 @@ jobs:
         run: python3 -IB scripts/release/release.py attest --variant mingw
         env:
           TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
+          TRUEID_POLICY: ${{ inputs.policy }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS: >-
             {"mingw":{"id":"${{ needs.mingw.outputs.id }}","digest":"${{ needs.mingw.outputs.digest }}"}}
@@ -385,6 +392,7 @@ jobs:
         run: python3 -IB scripts/release/release.py assemble
         env:
           TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
+          TRUEID_POLICY: ${{ inputs.policy }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS: >-
             {"msvc":{"id":"${{ needs.msvc.outputs.id }}","digest":"${{ needs.msvc.outputs.digest }}"},
@@ -431,6 +439,7 @@ jobs:
         run: python3 -IB scripts/release/release.py stage
         env:
           TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
+          TRUEID_POLICY: ${{ inputs.policy }}
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS: >-
             {"final":{"id":"${{ needs.assemble.outputs.id }}","digest":"${{ needs.assemble.outputs.digest }}"}}
@@ -457,6 +466,7 @@ jobs:
         run: python3 -IB scripts/release/release.py publish
         env:
           TRUEID_V082_REVIEWER_IDS: ${{ vars.TRUEID_V082_REVIEWER_IDS }}
+          TRUEID_POLICY: ${{ inputs.policy }}
           GH_TOKEN: ${{ github.token }}
           DRAFT_ID: ${{ needs.stage.outputs.rid }}
           ASSET_IDS: ${{ needs.stage.outputs.ids }}
