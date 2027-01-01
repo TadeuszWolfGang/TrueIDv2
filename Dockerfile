@@ -98,7 +98,7 @@ COPY --from=systemd-bundle /export/ /
 
 # Ship only the files needed by the rustls binaries. Keep the builder and
 # systemd packages independent of the container's runtime distribution.
-FROM ubuntu:24.04 AS runtime-libs
+FROM ubuntu:26.04 AS runtime-libs
 RUN <<'EOF'
 set -eu
 apt-get -o APT::Update::Error-Mode=any update
